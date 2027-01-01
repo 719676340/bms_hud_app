@@ -29,6 +29,15 @@ import java.util.UUID
  *     TX 特征 6e400003 = 板→手机,每 2s 通知一行 "#b,<soc>,<volt>,<cur>"。
  *
  * 断线自动重连:断开后延时 3s 重新扫描;单次扫描 15s 超时;循环直到连上或 stop()。
+ *
+ * v0.7 MTU 协商(docs/PROTOCOL_V2.md §3, Android GATT 同一时刻仅允许一个操作, 时序死规定):
+ *   onServicesDiscovered 成功 → 只记 rx/tx 特征 + requestMtu(185) 即 return(不订阅);
+ *   onMtuChanged → 记 effectiveMtu(status 失败也记实际值, 非法值保底 23)
+ *                → 再订阅 CCCD + setState(CONNECTED);
+ *   兜底: requestMtu 后挂 2s 定时器, 届时仍未 CONNECTED(个别机型不回调)按 23 走订阅
+ *   路径 —— mtuFlowDone 标志保证"回调/兜底"双路幂等, 只执行一次订阅+CONNECTED。
+ *   CONNECTED 延后到 MTU 流程完成 → 位图分片等大行发送时 MTU 必已就绪;
+ *   CONNECTED 前 sendLine 一律 false(老行为不变)。
  */
 class NusBleClient(private val context: Context) {
 
@@ -52,6 +61,16 @@ class NusBleClient(private val context: Context) {
 
         private const val RECONNECT_DELAY_MS = 3000L
         private const val SCAN_TIMEOUT_MS = 15000L
+
+        /** MTU 协商请求值:185 → 位图 27B/片时空中载荷 58B,余量充足;协商失败按 23 兜底 */
+        private const val MTU_REQUEST = 185
+
+        /** requestMtu 后等待 onMtuChanged 的兜底时限(个别机型受理后不回调) */
+        private const val MTU_FALLBACK_MS = 2000L
+
+        /** 发送队列容量(v0.7 16→128):全量位图一个 tick 连续入队 #G + 19~64 条 #g + #p
+         *  (MTU23 时 66 条),16 必丢;满丢最旧策略不变。 */
+        private const val SEND_QUEUE_CAPACITY = 128
     }
 
     enum class State { IDLE, SCANNING, CONNECTED }
@@ -90,11 +109,33 @@ class NusBleClient(private val context: Context) {
 
     private var gatt: BluetoothGatt? = null
     private var rxChar: BluetoothGattCharacteristic? = null
+
+    /** TX 特征(v0.7):onServicesDiscovered 时记下,MTU 流程收尾时用它订阅通知 */
+    private var txChar: BluetoothGattCharacteristic? = null
     private var scanning = false
+
+    // ---- v0.7 MTU 协商状态 ----
+    /**
+     * 协商完成的实际 MTU(单次 write 空中载荷上限 = effectiveMtu - 3 字节)。
+     * 默认 23:未协商完成前不允许按更大 MTU 发送(PROTOCOL_V2 §3 铁律)。
+     * 断开/stop 后复位为 23,新连接必须重新协商。
+     */
+    @Volatile
+    var effectiveMtu: Int = 23
+        private set
+
+    /** MTU 流程收尾幂等标志:onMtuChanged 与 2s 兜底双路只走一次订阅+CONNECTED */
+    private val mtuLock = Any()
+    private var mtuFlowDone = false
+
+    /** requestMtu 后 2s 仍未收到 onMtuChanged 时的兜底任务(断开/收尾时取消) */
+    private var mtuFallbackTask: Runnable? = null
 
     // ---- 发送队列:Android BLE 同一时刻只能挂一个 write, 上一条没回调就发
     //      下一条会静默丢失(HudService 1s 内可能发 #v/#n/#d 三条)。
-    //      所有指令先入队, onCharacteristicWrite 回调后再发下一条。----
+    //      所有指令先入队, onCharacteristicWrite 回调后再发下一条。
+    //      v0.7 容量 16→128:全量位图(#G+19~64 条 #g+#p, MTU23 时 66 条)须与
+    //      常规指令共存于队列, 16 必丢; 满丢最旧策略不变。----
     private val sendQueue = kotlin.collections.ArrayDeque<String>()
     private var writeInFlight = false
 
@@ -119,19 +160,25 @@ class NusBleClient(private val context: Context) {
         }
         gatt = null
         rxChar = null
+        txChar = null
+        // MTU 协商状态复位(兜底定时器已被上面的 removeCallbacksAndMessages 清掉, 这里清引用)
+        cancelMtuFallback()
+        synchronized(mtuLock) { mtuFlowDone = false }
+        effectiveMtu = 23
         setState(State.IDLE)
     }
 
     /**
-     * 发送一条指令行:入队,由队列逐条写出到 RX 特征(自动追加 '
-',
-     * WRITE_TYPE_NO_RESPONSE)。队列满(>16 条,说明链路堵了)丢最旧的。
-     * @return true = 已入队
+     * 发送一条指令行:入队,由队列逐条写出到 RX 特征(自动追加 '\n',
+     * WRITE_TYPE_NO_RESPONSE)。队列满(≥[SEND_QUEUE_CAPACITY] 条,说明链路堵了)丢最旧的。
+     * v0.7 容量 16→128:全量位图一个 tick 要连续入队 #G + 19~64 条 #g + #p
+     * (MTU23 时 66 条),16 必丢;满丢最旧策略不变。
+     * @return true = 已入队;未 CONNECTED / MTU 流程未完成一律 false(调用方自查)
      */
     fun sendLine(line: String): Boolean {
         if (state != State.CONNECTED || gatt == null || rxChar == null) return false
         synchronized(sendQueue) {
-            if (sendQueue.size >= 16) sendQueue.removeFirst()
+            if (sendQueue.size >= SEND_QUEUE_CAPACITY) sendQueue.removeFirst()
             sendQueue.addLast(line + "\n")
         }
         handler.post { pumpQueue() }
@@ -296,6 +343,11 @@ class NusBleClient(private val context: Context) {
                     }
                     gatt = null
                     rxChar = null
+                    txChar = null
+                    // MTU 协商状态复位: 新连接必须重新协商, 复位前按 23 兜底
+                    cancelMtuFallback()
+                    synchronized(mtuLock) { mtuFlowDone = false }
+                    effectiveMtu = 23
                     synchronized(sendQueue) { sendQueue.clear() }
                     writeInFlight = false
                     setState(State.IDLE)
@@ -319,23 +371,45 @@ class NusBleClient(private val context: Context) {
                 return
             }
             rxChar = rx
-            // 订阅 TX 通知(写 CCCD)
-            g.setCharacteristicNotification(tx, true)
-            val cccd = tx.getDescriptor(CCCD_UUID)
-            if (cccd != null) {
-                try {
-                    @Suppress("DEPRECATION")
-                    cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    @Suppress("DEPRECATION")
-                    g.writeDescriptor(cccd)
-                } catch (e: SecurityException) {
-                    Log.w(TAG, "写 CCCD 失败: ${e.message}")
+            txChar = tx
+            // v0.7 MTU 协商(PROTOCOL_V2 §3):服务发现成功后【只】发起 requestMtu 即返回,
+            // 不在这里订阅 —— Android GATT 同一时刻仅允许一个操作, MTU 请求在途时写
+            // CCCD 会被栈丢弃或行为未定义。订阅+CONNECTED 延后到 onMtuChanged(或 2s 兜底)。
+            synchronized(mtuLock) { mtuFlowDone = false }
+            val requested = try {
+                g.requestMtu(MTU_REQUEST)
+            } catch (e: SecurityException) {
+                Log.w(TAG, "requestMtu 异常: ${e.message}")
+                false
+            }
+            if (!requested) {
+                // 同步受理失败(不会回调 onMtuChanged): 按当前 effectiveMtu(=23)直接走订阅路径
+                Log.w(TAG, "requestMtu 未受理, 按 MTU=$effectiveMtu 继续(订阅+CONNECTED)")
+                finishMtuFlow(g)
+                return
+            }
+            // 兜底: 个别机型 requestMtu 受理后不回调 onMtuChanged, 2s 后仍未 CONNECTED
+            // 就按当前 effectiveMtu(默认 23)走订阅路径。幂等由 mtuFlowDone 标志保证,
+            // 回调与兜底双路只会执行一次 finishMtuFlow。
+            val fallback = Runnable {
+                if (g === gatt && state != State.CONNECTED && !isMtuFlowDone()) {
+                    Log.w(TAG, "onMtuChanged ${MTU_FALLBACK_MS / 1000}s 未回调(个别机型), 按 MTU=$effectiveMtu 继续订阅")
+                    finishMtuFlow(g)
                 }
             }
-            // 极简处理:订阅发出后即视为可用; 队列里若有积压立即放行
-            setState(State.CONNECTED)
-            Log.i(TAG, "NUS 就绪,可以发送指令")
-            handler.post { pumpQueue() }
+            mtuFallbackTask = fallback
+            handler.postDelayed(fallback, MTU_FALLBACK_MS)
+        }
+
+        /** MTU 协商回调: 记录实际 MTU(status 失败也记实际值, 非法值保底 23), 再走订阅+CONNECTED */
+        override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (g !== gatt) return   // 旧连接的迟到回调, 忽略
+            effectiveMtu = if (mtu < 23) 23 else mtu
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                Log.w(TAG, "MTU 协商失败 status=$status, 按实际值 mtu=$effectiveMtu 继续")
+            }
+            Log.i(TAG, "MTU 协商完成: effectiveMtu=$effectiveMtu")
+            finishMtuFlow(g)
         }
 
         /** 写完成回调(NO_RESPONSE 也会回调本地栈已发出):放行下一条 */
@@ -357,6 +431,57 @@ class NusBleClient(private val context: Context) {
         ) {
             handleNotify(characteristic.uuid, characteristic.value ?: return)
         }
+    }
+
+    // ---------------- MTU 流程收尾(订阅 + CONNECTED, 幂等) ----------------
+
+    /** 流程是否已完成(线程安全读) */
+    private fun isMtuFlowDone(): Boolean = synchronized(mtuLock) { mtuFlowDone }
+
+    /** 抢占收尾权(线程安全 check-and-set): 返回 false 表示另一路已收尾, 本路直接放弃 */
+    private fun tryEnterMtuFinish(): Boolean = synchronized(mtuLock) {
+        if (mtuFlowDone) false else {
+            mtuFlowDone = true
+            true
+        }
+    }
+
+    /** 取消 2s 兜底任务(收尾成功/断开/stop 时) */
+    private fun cancelMtuFallback() {
+        mtuFallbackTask?.let { handler.removeCallbacks(it) }
+        mtuFallbackTask = null
+    }
+
+    /**
+     * MTU 流程收尾: 订阅 TX 通知(写 CCCD)→ 置 CONNECTED。
+     * onMtuChanged 正常路径与 2s 兜底路径都会进这里, mtuFlowDone 保证只执行一次。
+     */
+    private fun finishMtuFlow(g: BluetoothGatt) {
+        if (!tryEnterMtuFinish()) return
+        cancelMtuFallback()
+        val tx = txChar
+        if (tx == null) {
+            // 理论不可达(只有 onServicesDiscovered 找到特征后才会发起 MTU 流程);
+            // 若断开清理竞态到这里, 放弃订阅, 等重连流程重来
+            Log.w(TAG, "MTU 收尾时 TX 特征已缺失(连接可能已被清理), 放弃订阅")
+            return
+        }
+        try {
+            g.setCharacteristicNotification(tx, true)
+            val cccd = tx.getDescriptor(CCCD_UUID)
+            if (cccd != null) {
+                @Suppress("DEPRECATION")
+                cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                @Suppress("DEPRECATION")
+                g.writeDescriptor(cccd)
+            }
+        } catch (e: SecurityException) {
+            Log.w(TAG, "订阅 TX 失败: ${e.message}")
+        }
+        // 沿 v0.6 极简处理: 订阅发出后即视为可用; 队列里若有积压立即放行
+        setState(State.CONNECTED)
+        Log.i(TAG, "NUS 就绪, effectiveMtu=$effectiveMtu")
+        handler.post { pumpQueue() }
     }
 
     // ---------------- TX 通知处理 ----------------
