@@ -76,6 +76,8 @@ class MainActivity : Activity() {
         toggleBtn = findViewById(R.id.btnToggle)
         bindStatusView = findViewById(R.id.tvBindStatus)
         scanBtn = findViewById(R.id.btnScanBattery)
+        val testNavBtn = findViewById<Button>(R.id.btnTestNav)
+        val testClearBtn = findViewById<Button>(R.id.btnTestClear)
         unbindBtn = findViewById(R.id.btnUnbind)
         listView = findViewById(R.id.listBattery)
         navDebugView = findViewById(R.id.tvNavDebug)
@@ -125,6 +127,18 @@ class MainActivity : Activity() {
             bindTo(c)
         }
         unbindBtn.setOnClickListener { unbind() }
+
+        // 板子显示端测试: 直接发转向/距离指令(不依赖高德, 验证 HUD 页渲染链路)
+        testNavBtn.setOnClickListener {
+            if (!HudService.isRunning || !HudService.sendCommand("#n,R") ||
+                !HudService.sendCommand("#d,120")) {
+                Toast.makeText(this, R.string.err_ble_not_connected, Toast.LENGTH_LONG).show()
+            }
+        }
+        testClearBtn.setOnClickListener {
+            HudService.sendCommand("#n,N")
+            HudService.sendCommand("#d,0")
+        }
 
         // 恢复本地显示的绑定(真值在板子)
         boundAddr = prefs.getString("bind_addr", null)

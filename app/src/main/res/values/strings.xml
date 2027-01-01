@@ -32,4 +32,6 @@
     <string name="nav_listener_on">通知监听: 已连接</string>
     <string name="nav_current_none">当前导航: 无</string>
     <string name="nav_current_fmt">当前导航: %1$s / %2$dm</string>
+    <string name="btn_test_nav">测试: 右转120m</string>
+    <string name="btn_test_clear">清除导航显示</string>
 </resources>
