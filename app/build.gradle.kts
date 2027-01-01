@@ -25,6 +25,12 @@ android {
         versionCode = 8
         versionName = "0.7.1"
 
+        // 只打包 arm64 库: 真机全是 arm64(小米15), 砍掉 v7a/x86 可省约 1/3 体积
+        // (APK 140MB 主要是高德地图引擎的 .so, 模拟器/x86 设备用不到)
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+
         // 高德定位 KEY: 从 local.properties 或环境变量读, 不硬编码进仓库
         // (自用项目也可以直接把 KEY 写在这里)
         val amapKey = (project.findProperty("AMAP_KEY") as String?)
