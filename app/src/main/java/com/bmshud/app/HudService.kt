@@ -108,8 +108,30 @@ class HudService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        // targetSdk 34:必须先 startForeground 再谈别的
-        startForeground(NOTIF_ID, buildForegroundNotification())
+        // targetSdk 34(Android 14): startForeground 必须显式传 serviceType,
+        // 且类型要与 Manifest 声明一致, 否则 MissingForegroundServiceTypeException 闪退。
+        // connectedDevice=BLE 连板子, location=定位车速; 两者运行时权限缺一则降级为另一类。
+        val hasLocation = checkSelfPermission(android.Manifest.permission.ACCESS_FINE_LOCATION) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED &&
+            (android.os.Build.VERSION.SDK_INT < 34 ||
+             checkSelfPermission(android.Manifest.permission.FOREGROUND_SERVICE_LOCATION) ==
+             android.content.pm.PackageManager.PERMISSION_GRANTED)
+        val hasBt = android.os.Build.VERSION.SDK_INT < 31 ||
+            checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+        var type = 0
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            if (hasBt) type = type or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            if (hasLocation) type = type or android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+            if (type == 0) {
+                // 一个权限都没有: 至少用 connectedDevice 起服务(Manifest 已声明该权限),
+                // 否则 startForeground 因 type=0 在 Android 14 上抛异常
+                type = android.content.pm.ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE
+            }
+            startForeground(NOTIF_ID, buildForegroundNotification(), type)
+        } else {
+            startForeground(NOTIF_ID, buildForegroundNotification())
+        }
         instance = this
     }
 

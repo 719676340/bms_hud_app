@@ -70,8 +70,11 @@
             android:exported="false"
             android:foregroundServiceType="connectedDevice|location" />
 
-        <!-- 高德定位 SDK 内部 service(必须声明, 否则定位不回调) -->
-        <service android:name="com.amap.api.location.APSService" />
+        <!-- 高德定位 SDK 内部 service(必须声明, 否则定位不回调);
+             Android 14 (targetSdk 34) 要求前台 service 显式类型, 与 location 权限配套 -->
+        <service
+            android:name="com.amap.api.location.APSService"
+            android:foregroundServiceType="location" />
     </application>
 
 </manifest>
