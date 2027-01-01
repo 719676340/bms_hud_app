@@ -4,21 +4,63 @@ import android.content.Context
 import android.util.Log
 import com.amap.api.location.AMapLocationClient
 import com.amap.api.location.AMapLocationClientOption
+import com.amap.api.maps.model.LatLng
 import com.amap.api.navi.AMapNavi
 import com.amap.api.navi.AMapNaviListener
 import com.amap.api.navi.NaviSetting
+import com.amap.api.navi.enums.TravelStrategy
 import com.amap.api.navi.model.NaviLatLng
+import com.amap.api.navi.model.NaviPoi
 
 /**
  * NaviController —— 自建导航核心(高德导航 SDK 9.5.0, 纯数据模式无地图 UI)。
  *
  * API 全部按官方 javadoc 逐字核对(a.amap.com Android_Navi_Doc), 关键点:
  *   - 隐私合规在 NaviSetting(非 AMapNavi), 必须最先调;
- *   - calculateRideRoute(from, to) 简洁重载(骑行);
  *   - startNavi(1) 参数是 int(1=实时 2=模拟), 不是枚举;
  *   - 监听回调: onNaviInfoUpdate(NaviInfo) 参数类是 NaviInfo(不是 AMapNaviInfo);
  *   - SDK 没有 AMapNaviAdapter 适配类(那是官方 demo 自建的), 所以这里完整
  *     实现 AMapNaviListener 全部方法(大多数为空实现)。
+ *
+ * v0.7 算路预览态(javadoc 核对结论, T4 关键输入, 依据
+ * https://a.amap.com/lbs/static/unzip/Android_Navi_Doc/ 各类页面):
+ *   - 骑行策略常量: AMapNavi 类内没有骑行 int 策略常量(仅 SLOPE_TYPE_UP/DOWN,
+ *     与骑行无关); 骑行策略经 com.amap.api.navi.enums.TravelStrategy 枚举传入
+ *     (7.5.0 起), 只有两档: SINGLE=单路径(推荐主结果) / MULTIPLE=多路径(备选集)。
+ *   - calculateRideRoute 可用重载(4 个):
+ *       calculateRideRoute(NaviLatLng to)
+ *       calculateRideRoute(NaviLatLng from, NaviLatLng to)          ← v0.6 所用
+ *       calculateRideRoute(NaviPoi fromPoi, NaviPoi toPoi,
+ *                          TravelStrategy strategy)                 ← 本单采用
+ *       calculateRideRoute(NaviPoi fromPoi, List<NaviPoi> wayPoints,
+ *                          NaviPoi toPoi, TravelStrategy strategy)  ← 9.3.5 起, 收费
+ *     其中 NaviPoi 构造为 NaviPoi(String name, LatLng latlng, String poiId),
+ *     LatLng 是 maps 包类型(与导航包 NaviLatLng 不同); poiId 传空串
+ *     (setDirection 注释明确"PoiId 为空, 经纬度非空才有效", 空串合法)。
+ *   - AMapNaviPath 取长度/时间的方法名(骑行返回值有效性 v0.6 遗留待验):
+ *       getAllLength() -> Int, 路线总长度(米), 失败返回 -1;
+ *       getAllTime()   -> Int, 路线所需时间(秒), 失败返回 -1;
+ *       getCoordList() -> List<NaviLatLng>, 全部坐标点。
+ *   - 多路径获取: AMapNavi.getNaviPath() 单条("驾车、骑行与步行共用");
+ *     AMapNavi.getNaviPaths() -> HashMap<Integer, AMapNaviPath> 多条。
+ *     selectRouteId(int) 标注"仅驾车模式有效", 骑行导航前无法选主路线,
+ *     故本类 beginNavigation() 用 startNavi(1) 对当前路径导航。
+ *   - NaviInfo 剩余距离/时间(Kotlin 属性语法访问 getter):
+ *       curStepRetainDistance 当前路段剩余距离(javadoc 标"仅驾车有效", 骑行待验);
+ *       pathRetainDistance 路线剩余距离(同上, 仅驾车标注, 骑行待验);
+ *       pathRetainTime 路线剩余时间秒(未标注驾车限制); 负值一律当未知。
+ *   - AMapNaviLocation.getCoord() -> NaviLatLng(无 getLat/getLon),
+ *     再经 NaviLatLng.getLatitude()/getLongitude() 取经纬度;
+ *     getSpeed() 返回值就是 km/h(javadoc 标注"公里/小时", 用户 2027-01-01
+ *     真机确认; v0.6 误按 m/s ×3.6 导致车速虚高, 已修复)。注意与定位 SDK 的
+ *     AMapLocation(Android Location 契约, m/s, AmapSpeedSource 里 ×3.6
+ *     才正确)不是同一个类。
+ *
+ * v0.7 数据流: 选点 -> previewRoute(串行 SINGLE/MULTIPLE 两轮算路, 每轮
+ * onSuccess 先深拷贝路径快照再发起下一轮, AMapNavi 单实例只保留当前路径)
+ * -> 去重 -> 发布 routeOptions 并 routePreviewSeq++(页面画卡片/折线,
+ * T4 编码器读 routeOptions/selectedRouteIndex 全量重发)
+ * -> 用户点[开始导航] beginNavigation() -> startNavi(1) 才进入导航态。
  */
 object NaviController {
 
@@ -30,10 +72,41 @@ object NaviController {
         val turnCode: String,       // "L"/"R"/"F"/"N"
         val distM: Int?,            // 距下一转向(米), null=未知
         val speedKmh: Float,
-        val iconRaw: Int            // 原始 iconType(校准日志用)
+        val iconRaw: Int,           // 原始 iconType(校准日志用)
+        val pathRemainM: Int? = null,   // 整条路线剩余距离(米), null=未知(骑行待验)
+        val pathRemainSec: Int? = null, // 整条路线剩余时间(秒), null=未知
+        val curLat: Double? = null,     // 导航中逐点纬度(供 T4 发 #p)
+        val curLon: Double? = null      // 导航中逐点经度
     )
 
     @Volatile var latest: NaviState = NaviState(false, "N", null, 0f, -1)
+        private set
+
+    /**
+     * 路线预览快照: 深拷贝自 AMapNaviPath(坐标转 (lat,lon) Pair 列表,
+     * 不再持有 SDK 对象, 后续算路会覆盖 SDK 内部路径)。
+     * strategy 记录来源策略档位: 0=TravelStrategy.SINGLE, 1=MULTIPLE(ordinal)。
+     */
+    data class RouteOption(
+        val points: List<Pair<Double, Double>>,   // (lat,lon) 深拷贝坐标列
+        val lengthM: Int,                         // 路线长度(米), getAllLength()
+        val timeSec: Int,                         // 路线时间(秒), getAllTime()
+        val strategy: Int,                        // 0=单路径(推荐) 1=多路径(备选)
+        val label: String                         // "推荐"/"备选A"/"备选B"
+    )
+
+    /** 当前预览路线集(T4 编码器读取; 非预览期为空) */
+    @Volatile var routeOptions: List<RouteOption> = emptyList()
+        private set
+
+    /** 预览数据版本号: 每次算路成功集齐发布后 +1, 点卡片切换也 +1(触发 T4 全量重发) */
+    @Volatile var routePreviewSeq: Long = 0
+
+    /** 选中策略下标(卡片切换写入, T4 重发对应路线用) */
+    @Volatile var selectedRouteIndex: Int = 0
+
+    /** 上次预览发布失败原因(null=正常), 供页面 Toast */
+    @Volatile var previewError: String? = null
         private set
 
     private var navi: AMapNavi? = null
@@ -41,6 +114,22 @@ object NaviController {
     private var lastLoc: NaviLatLng? = null
     private var initialized = false
     private var startPending: NaviLatLng? = null   // 等定位后自动开始的目的地
+
+    // ---------------- 预览算路流程状态(主线程发起, SDK 回调线程收尾, previewLock 同步) ----------------
+
+    private val previewLock = Any()
+    private var previewActive = false       // 预览算路流程进行中(收到回调才处理)
+    private var curStrategyIdx = 0          // 当前在途策略下标(RIDE_STRATEGIES 索引)
+    private var pendingDest: NaviLatLng? = null   // 串行流程中要反复用的终点
+    private val collected = mutableListOf<RouteOption>()   // 各策略路径快照暂存(锁内读写)
+
+    /**
+     * 骑行策略 = TravelStrategy 枚举(9.5.0 无骑行 int 常量, 见类头核对结论):
+     * 串行两轮 —— 先 SINGLE 收"推荐", 后 MULTIPLE 收"备选A/B/C…"。
+     * AMapNavi 单实例只保留当前路径, 每轮 onCalculateRouteSuccess 必须
+     * 先深拷贝快照再发起下一轮, 不拷贝必被覆盖。
+     */
+    private val RIDE_STRATEGIES = arrayOf(TravelStrategy.SINGLE, TravelStrategy.MULTIPLE)
 
     /** 初始化(幂等): 隐私合规 + 实例 + 定位。成功返回 true */
     fun init(context: Context): Boolean {
@@ -61,32 +150,200 @@ object NaviController {
         }
     }
 
-    /** 搜索并选定终点后调: 先算路(骑行), 成功自动 startNavi */
-    fun startRideRoute(dest: NaviLatLng) {
-        val n = navi ?: return
+    /**
+     * 搜索并选定终点后调: 发起骑行算路, 成功后进入【预览态】(出卡片+折线),
+     * 不再自动 startNavi —— 由用户点[开始导航]时经 beginNavigation() 进入导航。
+     * 返回 false 表示请求未受理(SDK 未初始化); 无定位时受理但挂起等定位。
+     */
+    fun previewRoute(dest: NaviLatLng): Boolean {
+        if (navi == null) {
+            Log.w(TAG, "导航 SDK 未初始化, 忽略算路请求")
+            return false
+        }
+        synchronized(previewLock) {
+            previewActive = true
+            curStrategyIdx = 0
+            pendingDest = dest
+            collected.clear()
+            routeOptions = emptyList()
+            selectedRouteIndex = 0
+            previewError = null
+        }
+        // 复位转向字段(active 语义不变: 仍只在 startNavi 后为 true)
+        latest = latest.copy(active = false, turnCode = "N", distM = null, iconRaw = -1)
         val from = lastLoc
         if (from == null) {
             startPending = dest
             Log.w(TAG, "等待定位后自动算路...")
-            return
+            return true   // 请求已受理, 定位回调里补发
         }
-        latest = latest.copy(active = false, turnCode = "N", distM = null, iconRaw = -1)
-        val ok = try {
-            n.calculateRideRoute(from, dest)
-        } catch (e: Exception) {
-            Log.e(TAG, "算路调用异常: ${e.message}")
-            false
-        }
-        Log.i(TAG, "算路请求: from=$from to=$dest -> $ok")
+        startPending = null
+        issueStrategy(from, dest, 0)
+        return true
     }
 
-    /** 停止导航并复位状态 */
+    /** 旧入口(空壳转调): v0.6 的"算路即导航"语义已废弃, 现在只进预览态 */
+    @Deprecated("算路后进预览态, 由用户点击开始导航", ReplaceWith("previewRoute(dest)"))
+    fun startRideRoute(dest: NaviLatLng) {
+        previewRoute(dest)
+    }
+
+    /** 发起第 idx 个策略的算路; 同步失败(参数错等)无异步回调, 直接按失败推进 */
+    private fun issueStrategy(from: NaviLatLng, dest: NaviLatLng, idx: Int) {
+        synchronized(previewLock) {
+            if (!previewActive) return
+            curStrategyIdx = idx
+        }
+        val strategy = RIDE_STRATEGIES[idx]
+        val ok = try {
+            val fromPoi = NaviPoi("", LatLng(from.latitude, from.longitude), "")
+            val toPoi = NaviPoi("", LatLng(dest.latitude, dest.longitude), "")
+            navi?.calculateRideRoute(fromPoi, toPoi, strategy) ?: false
+        } catch (e: Exception) {
+            Log.e(TAG, "算路调用异常(strategy=$strategy): ${e.message}")
+            false
+        }
+        Log.i(TAG, "算路请求[$idx/${RIDE_STRATEGIES.size}] strategy=$strategy -> $ok")
+        if (!ok) advancePreview(idx)
+    }
+
+    /** 一个策略收尾(成功/失败), 推进下一个或发布预览 */
+    private fun advancePreview(finishedIdx: Int) {
+        val next = finishedIdx + 1
+        val dest = synchronized(previewLock) { pendingDest }
+        if (dest != null && next < RIDE_STRATEGIES.size) {
+            val from = lastLoc
+            if (from == null) {
+                finishPreview()
+                return
+            }
+            // 串行推进: 上一策略快照此刻已深拷贝, 覆盖 AMapNavi 内部路径是安全的
+            issueStrategy(from, dest, next)
+        } else {
+            finishPreview()
+        }
+    }
+
+    /** 算路成功回调(SDK 线程): 按在途策略收路径快照, 再推进下一策略 */
+    private fun handleCalcSuccess() {
+        val idx = synchronized(previewLock) {
+            if (!previewActive) {
+                // 非预览流程的算路回调 = 导航中偏航/拥堵重算成功(latest.active 时):
+                // SDK 内部路径已被更新, 深拷贝单条发布(label="重算"), finishPreview
+                // 内去重+seq++ —— 触发 HudService 全量重发并刷新 #p 投影基准
+                // (否则偏航后位图不更新, 位置点被钳在旧路线边缘); 非导航态维持忽略
+                if (latest.active) {
+                    navi?.naviPath?.let { collectPath(it, 0, "重算") }
+                    finishPreview()
+                }
+                return
+            }
+            curStrategyIdx
+        }
+        val n = navi ?: return
+        if (idx == 0) {
+            // 第 1 轮 SINGLE: 单条"推荐"主结果
+            n.naviPath?.let { collectPath(it, idx, "推荐") }
+        } else {
+            // 第 2 轮 MULTIPLE: getNaviPaths() 全部备选, 按 routeId 升序保证顺序稳定;
+            // 兜底: 极端情况下多路径只回当前单条, 退化用 getNaviPath()
+            val paths = n.naviPaths
+            if (!paths.isNullOrEmpty()) {
+                paths.entries.sortedBy { it.key }.forEachIndexed { i, e ->
+                    collectPath(e.value, idx, altLabel(i))
+                }
+            } else {
+                n.naviPath?.let { collectPath(it, idx, altLabel(0)) }
+            }
+        }
+        advancePreview(idx)
+    }
+
+    /** AMapNaviPath -> RouteOption 深拷贝(坐标转 Pair 列表, 不再持有 SDK 对象) */
+    private fun collectPath(
+        path: com.amap.api.navi.model.AMapNaviPath,
+        strategyIdx: Int,
+        label: String
+    ) {
+        // getAllLength()(米)/getAllTime()(秒)/getCoordList(), 失败返回 -1(见类头核对)
+        val pts = path.coordList?.map { Pair(it.latitude, it.longitude) }.orEmpty()
+        if (pts.isEmpty()) return   // 无坐标的空路径不收录
+        synchronized(previewLock) {
+            collected.add(RouteOption(pts, path.allLength, path.allTime, strategyIdx, label))
+        }
+    }
+
+    /** 备选序号 -> label: 0..25 为"备选A/备选B/…", 之后退化为"备选27"式数字 */
+    private fun altLabel(i: Int): String =
+        if (i < 26) "备选${('A' + i)}" else "备选${i + 1}"
+
+    /** 算路流程收尾: 去重后发布 routeOptions 并 seq++(通知页面与 T4 编码器) */
+    private fun finishPreview() {
+        synchronized(previewLock) {
+            previewActive = false
+            pendingDest = null
+            val deduped = dedupRoutes(collected)
+            routeOptions = deduped
+            selectedRouteIndex = 0
+            previewError = if (deduped.isEmpty()) "算路失败或无可用路线" else null
+            collected.clear()
+        }
+        routePreviewSeq++
+        Log.i(TAG, "预览发布: ${routeOptions.size} 条, seq=$routePreviewSeq")
+    }
+
+    /**
+     * 去重: 两条路线首末点相同且长度差 <50m 视为同一路线, 保留 label 靠前者
+     * (collected 顺序即 label 顺序: "推荐"最先, 先到先留)。
+     */
+    private fun dedupRoutes(list: List<RouteOption>): List<RouteOption> {
+        val out = mutableListOf<RouteOption>()
+        for (r in list) {
+            val dup = out.any { o ->
+                o.points.first() == r.points.first() &&
+                    o.points.last() == r.points.last() &&
+                    kotlin.math.abs(o.lengthM - r.lengthM) < 50
+            }
+            if (!dup) out.add(r)
+        }
+        return out
+    }
+
+    /** 预览态下用户点[开始导航]: 对当前路径进入实时 GPS 导航(startNavi 1=实时) */
+    fun beginNavigation(): Boolean {
+        if (routeOptions.isEmpty()) {
+            Log.w(TAG, "无预览路线, 忽略开始导航(仅预览态有效)")
+            return false
+        }
+        if (latest.active) return true   // 已在导航中, 防连点
+        val ok = try {
+            navi?.startNavi(1) ?: false   // 骑行导航前无 selectRouteId(仅驾车), 导航当前路径
+        } catch (e: Exception) {
+            Log.e(TAG, "startNavi 异常: ${e.message}")
+            false
+        }
+        Log.i(TAG, "开始导航: $ok")
+        return ok
+    }
+
+    /** 停止导航并复位状态(预览数据一并清空, 页面与 T4 靠 seq++ 感知) */
     fun stop() {
         try {
             navi?.stopNavi()
         } catch (e: Exception) {
             Log.w(TAG, "stopNavi: ${e.message}")
         }
+        synchronized(previewLock) {
+            previewActive = false
+            pendingDest = null
+            collected.clear()
+        }
+        startPending = null
+        routeOptions = emptyList()
+        selectedRouteIndex = 0
+        previewError = null
+        routePreviewSeq++
+        // latest 全量复位: 新增字段默认 null, pathRemain/cur 坐标一并清空
         latest = NaviState(false, "N", null, latest.speedKmh, -1)
         Log.i(TAG, "导航已停止")
     }
@@ -103,6 +360,16 @@ object NaviController {
         }
         navi = null
         initialized = false
+        synchronized(previewLock) {
+            previewActive = false
+            pendingDest = null
+            collected.clear()
+        }
+        startPending = null
+        routeOptions = emptyList()
+        selectedRouteIndex = 0
+        previewError = null
+        routePreviewSeq++
     }
 
     // ---------------- 定位(拿当前坐标做起点 + 备用速度) ----------------
@@ -124,7 +391,7 @@ object NaviController {
                     }
                     startPending?.let { dest ->
                         startPending = null
-                        startRideRoute(dest)
+                        previewRoute(dest)
                     }
                 }
             }
@@ -136,17 +403,12 @@ object NaviController {
 
     private val naviListener = object : AMapNaviListener {
 
-        /** 算路成功: 自动进入实时 GPS 导航(startNavi 参数 1=实时) */
-        /** 9.5.0 里两个重载都是抽象方法, 必须同时实现(旧 IntArray 版 deprecated) */
+        /** 算路成功(9.5.0 新签名, 两个重载都是抽象方法必须同时实现): 预览流程收快照并推进下一策略, 不再自动 startNavi */
         override fun onCalculateRouteSuccess(
             result: com.amap.api.navi.model.AMapCalcRouteResult?
         ) {
-            Log.i(TAG, "算路成功, startNavi GPS")
-            try {
-                navi?.startNavi(1)
-            } catch (e: Exception) {
-                Log.e(TAG, "startNavi 异常: ${e.message}")
-            }
+            Log.i(TAG, "算路成功(预览流程收快照)")
+            handleCalcSuccess()
         }
 
         @Deprecated("Deprecated in Java")
@@ -158,6 +420,11 @@ object NaviController {
             result: com.amap.api.navi.model.AMapCalcRouteResult?
         ) {
             Log.w(TAG, "算路失败 code=${result?.errorCode}")
+            // 预览流程: 该策略按 0 条收尾, 推进下一策略或发布已有快照(单路线底线)
+            val idx = synchronized(previewLock) {
+                if (!previewActive) -1 else curStrategyIdx
+            }
+            if (idx >= 0) advancePreview(idx)
         }
 
         @Deprecated("Deprecated in Java")
@@ -165,26 +432,44 @@ object NaviController {
             // 旧签名兜底(9.5.0 里同为抽象方法)
         }
 
-        /** 每秒导航状态: 转向图标 + 距下一路段剩余距离 —— HUD 的数据源 */
+        /** 每秒导航状态: 转向图标 + 距下一路段剩余距离 + 整条路线剩余 —— HUD 的数据源 */
         override fun onNaviInfoUpdate(naviInfo: com.amap.api.navi.model.NaviInfo?) {
             if (naviInfo == null) return
             val icon = naviInfo.iconType
             val dist = naviInfo.curStepRetainDistance
+            // 路径级剩余距离/时间: javadoc 标 getCurStepRetainDistance/getPathRetainDistance
+            // "仅驾车模式有效", getPathRetainTime 未标注 —— 骑行模式下字段是否有效
+            // 是 v0.6 遗留待验项, 负值一律当未知(null), 真机校准后如需换字段再改这里
+            val pathDist = naviInfo.pathRetainDistance
+            val pathTime = naviInfo.pathRetainTime
             latest = NaviState(
                 active = true,
                 turnCode = iconToTurnCode(icon),
                 distM = if (dist >= 0) dist else null,
                 speedKmh = latest.speedKmh,
-                iconRaw = icon
+                iconRaw = icon,
+                pathRemainM = if (pathDist >= 0) pathDist else null,
+                pathRemainSec = if (pathTime >= 0) pathTime else null,
+                curLat = latest.curLat,
+                curLon = latest.curLon
             )
         }
 
-        /** 逐点定位(导航中): 速度从这里取(多普勒 m/s) */
+        /** 逐点定位(导航中): 速度 + 逐点坐标(供 T4 发 #p) */
         override fun onLocationChange(location: com.amap.api.navi.model.AMapNaviLocation?) {
             if (location == null) return
-            val kmh = location.speed * 3.6f
             if (latest.active) {
-                latest = latest.copy(speedKmh = kmh)
+                // getSpeed() 返回值就是 km/h(官方 javadoc 标注"公里/小时";
+                // 用户 2027-01-01 真机确认)——v0.6 曾误按 m/s 再乘 3.6 导致车速
+                // 虚高 3.6 倍, 已去除换算, 停更/节流语义保持不变。
+                // 注意区分: 这是导航 SDK 的 AMapNaviLocation, 与定位 SDK 的
+                // AMapLocation(继承 Android Location 契约, m/s, AmapSpeedSource
+                // 里 ×3.6 才正确)不是同一个类, 不要互相"修正"。
+                latest = latest.copy(
+                    speedKmh = location.speed,
+                    curLat = location.coord?.latitude,
+                    curLon = location.coord?.longitude
+                )
             }
         }
 
@@ -204,7 +489,10 @@ object NaviController {
 
         override fun onArrivedWayPoint(wayID: Int) {}
 
-        override fun onArriveDestination() {}
+        override fun onArriveDestination() {
+            Log.i(TAG, "到达目的地")
+            stop()   // 收尾: 清 active(板子发 #R 收缩略图)/卡片折线数据/pathRemain/cur
+        }
 
         override fun onReCalculateRouteForYaw() {
             Log.i(TAG, "偏航, 重新算路...")
