@@ -25,7 +25,7 @@
     <string name="list_item_fmt">%1$s  [%2$s]  %3ddBm
 %4$s</string>
     <string name="list_scanning">扫描中…</string>
-    <string name="list_empty">未发现电池保护板(确认电池已上电)</string>
+    <string name="list_empty">未发现电池广播：电池可能已被板子连接并停止广播。若只有一块电池无需扫描——板子会自动连接；多块电池时，先断开板子电源再扫描。</string>
     <string name="nav_debug_title">导航通知校准(开发用, 校准后移除)</string>
     <string name="nav_debug_empty">等待通知…</string>
     <string name="nav_listener_off">⚠ 通知使用权未授予(点按钮 1 勾选本应用, 可能需重启 App)</string>
