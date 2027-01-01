@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">BMS HUD</string>
+    <string name="status_initial">BLE: 未启动</string>
+    <string name="btn_open_listener">1. 打开「通知使用权」设置</string>
+    <string name="btn_toggle_start">2. 启动推送服务</string>
+    <string name="btn_toggle_stop">停止推送服务</string>
+    <string name="hint_usage">步骤:① 扫描并选定自己的电池(板子只连这块) → ② 在「通知使用权」勾选本应用 → ③ 打开高德/百度导航 → ④ 启动推送服务。</string>
+    <string name="hud_channel_name">HUD 推送服务</string>
+    <string name="hud_notif_title">BMS HUD 推送中</string>
+    <string name="hud_notif_text">正在向 ESP-HUD 推送车速与导航信息</string>
+
+    <!-- 电池选择(Phase 3.5) -->
+    <string name="battery_section_title">电池选择(路上有多块保护板时必须选定)</string>
+    <string name="bind_status_none">当前: 未绑定(板子自动连第一块匹配品牌的电池)</string>
+    <string name="bind_status_fmt">当前已绑定: %1$s (%2$s)</string>
+    <string name="btn_scan_battery">扫描周围电池</string>
+    <string name="btn_scan_stop">停止扫描…</string>
+    <string name="btn_unbind">解除绑定</string>
+    <string name="bind_sent">已发送绑定指令,板子将只连接这块电池</string>
+    <string name="unbind_sent">已解除绑定</string>
+    <string name="scan_no_ble">扫描需要蓝牙与定位权限</string>
+    <string name="list_item_fmt">%1$s  [%2$s]  %3ddBm
+%4$s</string>
+    <string name="list_scanning">扫描中…</string>
+    <string name="list_empty">未发现电池保护板(确认电池已上电)</string>
+</resources>

@@ -1,0 +1,9 @@
+# Android / Gradle 构建产物
+*.iml
+.gradle/
+build/
+local.properties
+.idea/
+captures/
+.externalNativeBuild/
+.cxx/
