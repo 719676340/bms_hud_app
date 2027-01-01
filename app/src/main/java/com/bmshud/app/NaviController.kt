@@ -137,6 +137,7 @@ object NaviController {
     private val naviListener = object : AMapNaviListener {
 
         /** 算路成功: 自动进入实时 GPS 导航(startNavi 参数 1=实时) */
+        /** 9.5.0 里两个重载都是抽象方法, 必须同时实现(旧 IntArray 版 deprecated) */
         override fun onCalculateRouteSuccess(
             result: com.amap.api.navi.model.AMapCalcRouteResult?
         ) {
@@ -146,6 +147,11 @@ object NaviController {
             } catch (e: Exception) {
                 Log.e(TAG, "startNavi 异常: ${e.message}")
             }
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun onCalculateRouteSuccess(routeIds: IntArray?) {
+            // 旧签名: 新签名回调会走上面那个, 这里只兜底
         }
 
         override fun onCalculateRouteFailure(
