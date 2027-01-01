@@ -19,7 +19,9 @@
     <string name="btn_unbind">解除绑定</string>
     <string name="bind_sent">已发送绑定指令,板子将只连接这块电池</string>
     <string name="unbind_sent">已解除绑定</string>
-    <string name="scan_no_ble">扫描需要蓝牙与定位权限</string>
+    <string name="err_service_not_running">请先点"2. 启动推送服务", 等 BLE 显示"已连接"后再选电池</string>
+    <string name="err_ble_not_connected">板子未连接(BLE 未就绪), 请确认板子上电并等待"已连接"</string>
+    <string name="err_no_permission">缺少权限: 请到 设置→应用管理→BMS HUD→权限管理 开启"位置信息(始终允许)"和"附近的设备"</string>
     <string name="list_item_fmt">%1$s  [%2$s]  %3ddBm
 %4$s</string>
     <string name="list_scanning">扫描中…</string>

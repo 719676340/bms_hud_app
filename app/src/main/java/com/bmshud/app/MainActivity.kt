@@ -101,7 +101,18 @@ class MainActivity : Activity() {
             }
         }
         scanBtn.setOnClickListener {
-            if (scanner.isScanning()) scanner.stop() else scanner.start()
+            if (scanner.isScanning()) {
+                scanner.stop()
+            } else {
+                // 先确认权限, 不足直接指引(比扫描静默失败友好)
+                if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED ||
+                    (Build.VERSION.SDK_INT >= 31 && checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED)) {
+                    Toast.makeText(this, R.string.err_no_permission, Toast.LENGTH_LONG).show()
+                    requestRuntimePermissions()
+                    return@setOnClickListener
+                }
+                scanner.start()
+            }
         }
         listView.setOnItemClickListener { _, _, position, _ ->
             val c = candidates.getOrNull(position) ?: return@setOnItemClickListener
@@ -128,7 +139,7 @@ class MainActivity : Activity() {
     /** 把选定电池的 MAC 发给板子("#m,<mac>"),板子存 NVS 后只连这块 */
     private fun bindTo(c: BmsScanner.Candidate) {
         if (!HudService.isRunning) {
-            Toast.makeText(this, R.string.scan_no_ble, Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.err_service_not_running, Toast.LENGTH_LONG).show()
             return
         }
         // 板子解析接受 aa:bb:cc:dd:ee:ff(Android 地址即此格式,大小写不敏感)
@@ -141,14 +152,14 @@ class MainActivity : Activity() {
             scanner.stop()
             Toast.makeText(this, R.string.bind_sent, Toast.LENGTH_SHORT).show()
         } else {
-            Toast.makeText(this, R.string.scan_no_ble, Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.err_ble_not_connected, Toast.LENGTH_LONG).show()
         }
     }
 
     /** 解绑: 发 "#m,0" */
     private fun unbind() {
         if (!HudService.isRunning) {
-            Toast.makeText(this, R.string.scan_no_ble, Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, R.string.err_service_not_running, Toast.LENGTH_LONG).show()
             return
         }
         if (HudService.sendCommand("#m,0")) {
