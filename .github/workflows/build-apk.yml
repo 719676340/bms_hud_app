@@ -11,6 +11,10 @@ on:
     branches: [main]
   workflow_dispatch:   # 手动触发
 
+# Release 附件步骤需要 GITHUB_TOKEN 有 contents:write (默认只读会 403)
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
