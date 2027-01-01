@@ -54,7 +54,7 @@ class AmapSpeedSource(private val context: Context) {
             Log.e(TAG, "创建定位客户端失败: ${e.message}")
             return false
         }
-        val opt = AMapLocationClientOption(context).apply {
+        val opt = AMapLocationClientOption().apply {   // 公开构造器只有无参版; (context) 重载是 protected
             // 车载 HUD 场景: 高精度 + 连续定位 + 1s 周期, 不省电
             locationMode = AMapLocationClientOption.AMapLocationMode.Hight_Accuracy   // 高德官方拼写(Hight), 非 High
             interval = 1000L                     // 1s 一次
