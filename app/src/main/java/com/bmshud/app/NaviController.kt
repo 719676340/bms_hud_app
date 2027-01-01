@@ -227,7 +227,17 @@ object NaviController {
     /** 算路成功回调(SDK 线程): 按在途策略收路径快照, 再推进下一策略 */
     private fun handleCalcSuccess() {
         val idx = synchronized(previewLock) {
-            if (!previewActive) return   // 非预览流程的算路(理论上不存在), 直接忽略
+            if (!previewActive) {
+                // 非预览流程的算路回调 = 导航中偏航/拥堵重算成功(latest.active 时):
+                // SDK 内部路径已被更新, 深拷贝单条发布(label="重算"), finishPreview
+                // 内去重+seq++ —— 触发 HudService 全量重发并刷新 #p 投影基准
+                // (否则偏航后位图不更新, 位置点被钳在旧路线边缘); 非导航态维持忽略
+                if (latest.active) {
+                    navi?.naviPath?.let { collectPath(it, 0, "重算") }
+                    finishPreview()
+                }
+                return
+            }
             curStrategyIdx
         }
         val n = navi ?: return
@@ -479,7 +489,10 @@ object NaviController {
 
         override fun onArrivedWayPoint(wayID: Int) {}
 
-        override fun onArriveDestination() {}
+        override fun onArriveDestination() {
+            Log.i(TAG, "到达目的地")
+            stop()   // 收尾: 清 active(板子发 #R 收缩略图)/卡片折线数据/pathRemain/cur
+        }
 
         override fun onReCalculateRouteForYaw() {
             Log.i(TAG, "偏航, 重新算路...")
