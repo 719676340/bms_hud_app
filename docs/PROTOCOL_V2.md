@@ -69,12 +69,13 @@ key **大小写敏感**（沿 v1 规则）：#G/#R/#D 为大写，#g/#p/#e 为�
 
 ```
 状态: IDLE / RX(#G 之后未攒满)
-#G,64,64  → 校验通过: 清接收计数, 进 RX, valid=false(旧图挂起), pos 失效, dirty=1
+#G,64,64  → 校验通过: 清接收计数, 进 RX(写 staging 暂存), pos 失效, dirty=1;
+            已完成旧图(valid/bitmap)不动, 屏上继续显示旧图
             校验失败(w或h≠64/非数字/杂质): 整行忽略, 状态不变
 #g,<hex>  → 仅 RX 态处理; hex 长度为偶数且全为 hex 字符;
-            追加后超 512 字节 / 奇数长度 / 非法字符 → 中止: 回 IDLE,
-            valid=false, dirty=1, 该行 false;
-            攒满 512 → 回 IDLE, valid=true, seq++, dirty=1, 该行 true
+            超量/奇数长度/非法字符 → 中止: 回 IDLE(保留旧图与 valid),
+            计数器+1, dirty=1, 该行 false;
+            攒满 512 → staging 提交至显示缓冲, 回 IDLE, valid=true, seq++, dirty=1, 该行 true
             非 RX 态收到 #g → 整行忽略(返回 false)
 #p,x,y    → 仅位图 valid 时接受; x/y 必须为 0~63 的十进制整数(负号非法);
             更新 pos_x/pos_y/pos_valid, dirty=1
