@@ -56,13 +56,13 @@ class AmapSpeedSource(private val context: Context) {
         }
         val opt = AMapLocationClientOption(context).apply {
             // 车载 HUD 场景: 高精度 + 连续定位 + 1s 周期, 不省电
-            locationMode = AMapLocationClientOption.AMapLocationMode.H5_Accuracy_Mode
+            locationMode = AMapLocationClientOption.AMapLocationMode.Hight_Accuracy   // 高德官方拼写(Hight), 非 High
             interval = 1000L                     // 1s 一次
             isOnceLocation = false               // 持续定位
             isNeedAddress = false                // 不要地址反解析(省流量省时间)
             isLocationCacheEnable = true         // 允许缓存加速冷启动
             isMockEnable = false                 // 禁止模拟位置(防作弊, 也防开发者选项干扰)
-            sensorEnable = true                  // 用传感器辅助(隧道/高架下惯性推算)
+            setSensorEnable(true)                 // 用传感器辅助(隧道/高架下惯性推算)
             isGpsFirst = true                    // GPS 优先(车速以多普勒为准, 比网络定位准)
             gpsFirstTimeout = 8000L              // 8s 内等 GPS, 超时用网络定位
             httpTimeOut = 15000L
