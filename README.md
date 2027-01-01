@@ -14,12 +14,17 @@ bms_hud_app/
     └── src/main/
         ├── AndroidManifest.xml
         ├── java/com/bmshud/app/
-        │   ├── HudProtocol.kt              # 指令组装(#v/#n/#d/#t/#c) + #b 回传解析
-        │   ├── NavNotificationParser.kt    # 高德/百度通知文本 → 转向/距离/路名(启发式)
-        │   ├── NusBleClient.kt             # 扫 ESP-HUD → NUS 连接 → 订阅TX → 写RX + 自动重连
+        │   ├── HudProtocol.kt              # 指令组装(#v/#n/#d/#t/#c + v2: #G/#g/#p/#R/#D/#e) + #b 回传解析
+        │   ├── MinimapEncoder.kt           # 路线→64×64 单色位图(包围盒投影+Bresenham, 纯 Kotlin 零 android 依赖)
+        │   ├── NavNotificationParser.kt    # 高德/百度通知文本 → 转向/距离/路名(启发式, 备用通道)
+        │   ├── NusBleClient.kt             # 扫 ESP-HUD → NUS 连接 → requestMtu(185) → 订阅TX → 写RX(队列128) + 自动重连
         │   ├── GpsSpeedSource.kt           # LocationManager GPS 速度(m/s×3.6)
-        │   ├── NotificationListenerImpl.kt # 通知监听,喂解析器,缓存 latestNav
-        │   ├── HudService.kt               # 前台服务:1s节拍 + 节流发送
+        │   ├── AmapSpeedSource.kt          # 高德融合定位取车速(非导航时速度源)
+        │   ├── NotificationListenerImpl.kt # 通知监听,喂解析器,缓存 latestNav(备用)
+        │   ├── HudService.kt               # 前台服务:1s节拍 + 节流发送 + v2 地图发送调度(全量/#p/#R/#D/#e)
+        │   ├── NaviController.kt           # 高德导航: 骑行策略两轮算路(SINGLE推荐+MULTIPLE备选)→预览态→beginNavigation
+        │   ├── NaviActivity.kt             # 地图画布+Inputtips提词+候选列表+路线卡片(纯代码布局)
+        │   ├── BmsScanner.kt               # 周围 BMS 扫描分类(品牌+信号排序)
         │   └── MainActivity.kt             # 状态 + 授权跳转 + 服务开关
         └── res/ (values/strings.xml, layout/activity_main.xml)
 ```
@@ -74,6 +79,15 @@ bms_hud_app/
 4. **节流核对**：手机静止时串口不应刷屏 `cmd v`（>1 km/h 才发）；时钟只在整分钟出现一条 `cmd c`。
 
 ## 变更记录
+
+### v0.7.0（2027-01-01）地图导航升级（分支 feat/v0.7-map-nav）
+- **搜索提词**：NaviActivity 输入框 300ms 防抖 → 高德 Inputtips（`requestInputtipsAsyn`）实时候选（名称+区域+距离），generation 防过期响应；tip 无坐标时 POI 二次查询兜底。
+- **地图画布**：内嵌 MapView（纯代码布局，生命周期五回调转发——9.5.0 无 onLowMemory），蓝点+目的地 marker，隐私接口（MapsInitializer/ServiceSettings/NaviSetting）在创建前统一调用。
+- **路线选择**：算路改预览态不再自动开导；骑行策略两轮串行（`TravelStrategy.SINGLE` 推荐 → `MULTIPLE` 备选），路线深拷贝快照+去重（首末点同且长度差<50m 合并）；卡片选中切换 `selectedRouteIndex`（触发板子缩略图全量重发）；点[开始导航]才 `startNavi(1)`。
+- **协议 v2 发送端**（[docs/PROTOCOL_V2.md](docs/PROTOCOL_V2.md)）：`requestMtu(185)` 协商（2s 兜底按 23）→ 分片自适应 `chunk=min(27,(mtu-7)/2)钳8`；新增 `MinimapEncoder`（路线→64×64 单色位图，纯 Kotlin）；HudService 调度：算路成功/换策略全量重发、#p ≤1条/秒且变化才发、导航退出发 #R、#D/#e 10s 节流；BLE 队列 16→128。
+- **车速单位修复**：`AMapNaviLocation.getSpeed()` 单位为 km/h（用户真机确认），删除误乘 3.6；`AmapSpeedSource`（Android Location 契约 m/s）不受影响。
+- 到达目的地自动 `stop()` 收尾；导航中偏航重算成功自动重发路线位图。
+- 云编译产物约 140MB（含高德地图引擎）。
 
 ### v0.3（2027-01-01）电池选择 + 云编译
 - **电池选择**（用户需求：路上很多保护板，不能乱连）：新增 `BmsScanner`，扫描周围所有 BMS 广播并按品牌（JBD/JK/Daly/ANT）分类、按信号排序；MainActivity 加列表，点一项即通过 NUS 发 `#m,<mac>` 给板子，板子存 NVS 后**只连这块**。新增"解除绑定"（发 `#m,0`）。
