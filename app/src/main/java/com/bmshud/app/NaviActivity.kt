@@ -1,6 +1,7 @@
 package com.bmshud.app
 
 import android.app.Activity
+import android.graphics.drawable.GradientDrawable
 import android.location.Location
 import android.os.Bundle
 import android.os.Handler
@@ -8,30 +9,39 @@ import android.os.Looper
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Log
+import android.view.View
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ListView
 import android.widget.SimpleAdapter
+import android.widget.TextView
 import android.widget.Toast
 import com.amap.api.maps.AMap
 import com.amap.api.maps.CameraUpdateFactory
 import com.amap.api.maps.MapView
 import com.amap.api.maps.MapsInitializer
 import com.amap.api.maps.model.LatLng
+import com.amap.api.maps.model.LatLngBounds
+import com.amap.api.maps.model.Marker
 import com.amap.api.maps.model.MarkerOptions
 import com.amap.api.maps.model.MyLocationStyle
+import com.amap.api.maps.model.Polyline
+import com.amap.api.maps.model.PolylineOptions
 import com.amap.api.navi.model.NaviLatLng
 import com.amap.api.services.help.Inputtips
 import com.amap.api.services.help.InputtipsQuery
 import com.amap.api.services.help.Tip
 
 /**
- * NaviActivity —— 自建导航控制页: 地图 + 搜索提词 + 选点导航。
+ * NaviActivity —— 自建导航控制页: 地图 + 搜索提词 + 算路预览 + 选路导航。
  * 纯 android.app.Activity + 纯代码布局(零 XML), 与全工程风格一致。
  *
- * 数据流: 输入框防抖提词(Inputtips) -> 点选候选 -> Tip 带坐标直接用,
+ * v0.7 数据流: 输入框防抖提词(Inputtips) -> 点选候选 -> Tip 带坐标直接用,
  * 无坐标则按 adcode+名称二次 POI 查询兜底 -> 地图落 marker 记目的地
- * -> NaviController.startRideRoute() -> 算路成功 SDK 自动 startNavi
+ * -> NaviController.previewRoute() 算路(不再自动导航) -> 预览态:
+ * 本页 500ms 轮询 routePreviewSeq, 画策略卡片(点卡片切换选中, seq++ 触发
+ * T4 全量重发)与路线折线(未选灰/选中蓝, 逐引用 remove 重画)
+ * -> 点[开始导航] -> NaviController.beginNavigation() -> startNavi(1)
  * -> 每秒回调 -> HudService 发 #n/#d/#v 给板子。
  *
  * 地图侧: navi-3dmap 内嵌 3D 地图, MapView 纯代码创建, 五个生命周期回调全转发
@@ -39,12 +49,18 @@ import com.amap.api.services.help.Tip
  * 不建第二套定位客户端, 导航定位仍走 NaviController 独立那套。
  * 坐标系: 高德全链路 GCJ-02, SDK 内部自洽, 不做偏移换算。
  *
- * API 均按官方 javadoc 逐字核对(a.amap.com Android_Map_Doc):
+ * API 均按官方 javadoc 逐字核对(a.amap.com Android_Map_Doc 与 Android_Navi_Doc):
  *   - Inputtips(context, query) + setInputtipsListener + requestInputtipsAsyn()
  *     (没有 getInputtipsAsyn, 同步版是 requestInputtips: List<Tip>);
  *   - Tip.getPoint() 返回 LatLonPoint(services 包), 落地图要转 maps 包 LatLng;
  *   - MapsInitializer.updatePrivacyShow(context, isContains, isShow) 在 MapView 创建前调;
- *   - AMap.setMyLocationEnabled(boolean) 无对应 getter, Kotlin 里只能显式方法调用。
+ *   - AMap.setMyLocationEnabled(boolean) 无对应 getter, Kotlin 里只能显式方法调用;
+ *   - AMap.addPolyline(PolylineOptions): Polyline(final 方法);
+ *   - PolylineOptions.addAll(Iterable<LatLng>)/width(float)/color(int)/zIndex(float);
+ *   - Polyline.remove()/Marker.remove()(2.0 起) —— 覆盖物一律逐引用 remove,
+ *     禁用 AMap.clear(boolean)(会连 marker/预览折线一起清掉);
+ *   - CameraUpdateFactory.newLatLngBounds(LatLngBounds, int padding);
+ *   - LatLngBounds.builder() 静态工厂(2.0.1 起) + Builder.include(LatLng)/build()。
  */
 class NaviActivity : Activity() {
 
@@ -54,6 +70,7 @@ class NaviActivity : Activity() {
     private lateinit var stopBtn: Button
     private lateinit var listView: ListView
     private lateinit var mapView: MapView
+    private lateinit var cardBox: android.widget.LinearLayout   // 策略卡片竖排容器
     private var aMap: AMap? = null
 
     // 列表数据: 提词候选与关键字 POI 共用一个 ListView, 用 mode 区分点击行为
@@ -63,6 +80,36 @@ class NaviActivity : Activity() {
 
     // 当前目的地(供开始导航按钮), 提词与关键字 POI 两条链路都汇到这里
     private var selected: NaviLatLng? = null
+
+    // ---------------- 预览态地图对象管理(逐引用 remove, 禁 aMap.clear) ----------------
+
+    /** 目的地 marker(换目的地时旧引用 remove 再加新的; clear 会连蓝点依赖的内部 overlay 一起动) */
+    private var destMarker: Marker? = null
+
+    /** 预览折线引用(换选中/新预览时逐条 remove 再重画, 不用 aMap.clear) */
+    private val previewLines = mutableListOf<Polyline>()
+
+    /** 上次渲染过的路线集引用(引用不变=仅切换选中, 不重置相机, 避免镜头跳动) */
+    private var renderedRef: List<NaviController.RouteOption>? = null
+
+    // ---------------- 预览轮询(纯代码实现, 500ms 看 routePreviewSeq/导航态) ----------------
+
+    private var seenPreviewSeq = -1L   // 轮询已处理的 routePreviewSeq
+    private var lastNavUi = false      // 轮询上次看到的导航态(开始/停止导航也要刷 UI)
+
+    private val previewPoll = object : Runnable {
+        override fun run() {
+            val seq = NaviController.routePreviewSeq
+            val navigating = NaviController.isNavigating()
+            val seqChanged = seq != seenPreviewSeq
+            if (seqChanged || navigating != lastNavUi) {
+                seenPreviewSeq = seq
+                lastNavUi = navigating
+                syncPreviewUi(seqChanged)
+            }
+            uiHandler.postDelayed(this, POLL_MS)
+        }
+    }
 
     // 提词防抖: 300ms 停顿才发请求; generation 计数丢弃过期响应
     // (主线程写/SDK 回调线程读, @Volatile 保证可见性)
@@ -107,11 +154,21 @@ class NaviActivity : Activity() {
         root.addView(mapView, android.widget.LinearLayout.LayoutParams(
             android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
+        // 策略卡片竖排容器(预览态可见, 导航中/无预览时 GONE)
+        cardBox = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            visibility = View.GONE
+        }
+        root.addView(cardBox)
+
         listView = ListView(this)
         root.addView(listView, android.widget.LinearLayout.LayoutParams(
             android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
 
-        startBtn = Button(this).apply { text = "开始导航(骑行)" }
+        startBtn = Button(this).apply {
+            text = "开始导航"
+            isEnabled = false   // 仅预览路线就绪后可点(轮询里维护)
+        }
         stopBtn = Button(this).apply { text = "停止导航" }
         root.addView(startBtn)
         root.addView(stopBtn)
@@ -153,23 +210,27 @@ class NaviActivity : Activity() {
                 adoptDest(pois[pos].second, pois[pos].first)
             }
         }
+        // [开始导航]: 仅预览路线就绪后可点 -> beginNavigation -> startNavi(1)
         startBtn.setOnClickListener {
-            val dest = selected
-            if (dest == null) {
-                Toast.makeText(this, "先从列表选一个目的地", Toast.LENGTH_SHORT).show()
+            if (NaviController.routeOptions.isEmpty()) {
+                Toast.makeText(this, "还没有可用的路线预览", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            if (!NaviController.init(this)) {
-                Toast.makeText(this, "导航 SDK 初始化失败", Toast.LENGTH_LONG).show()
+            if (!NaviController.beginNavigation()) {
+                Toast.makeText(this, "开始导航失败", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
-            NaviController.startRideRoute(dest)
-            Toast.makeText(this, "算路中…(GPS 定位后自动开始)", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "导航开始", Toast.LENGTH_SHORT).show()
         }
         stopBtn.setOnClickListener {
             NaviController.stop()
             Toast.makeText(this, "已停止", Toast.LENGTH_SHORT).show()
         }
+
+        // 启动预览轮询: 算路发布/卡片切换/导航态变化都靠它驱动 UI(见 previewPoll)
+        seenPreviewSeq = NaviController.routePreviewSeq
+        lastNavUi = NaviController.isNavigating()
+        uiHandler.post(previewPoll)
     }
 
     // ---------------- 地图 ----------------
@@ -329,15 +390,156 @@ class NaviActivity : Activity() {
 
     // ---------------- 选点与渲染 ----------------
 
-    /** 确定目的地: 落 marker + 镜头对准 + 记坐标(开始导航按钮即用这个) */
+    /** 确定目的地: 落 marker + 镜头对准 + 记坐标, 并发起算路预览(不再自动导航) */
     private fun adoptDest(ll: NaviLatLng, title: String) {
         selected = ll
         val map = aMap ?: return
-        map.clear(true)   // 清旧 marker, 参数 true 保留定位蓝点
+        // 旧 marker 逐引用 remove(禁 aMap.clear: 会连预览折线一起清掉)后加新的
+        destMarker?.remove()
         val pos = LatLng(ll.latitude, ll.longitude)
-        map.addMarker(MarkerOptions().position(pos).title(title))
+        destMarker = map.addMarker(MarkerOptions().position(pos).title(title))
         map.moveCamera(CameraUpdateFactory.newLatLngZoom(pos, 15f))
         Toast.makeText(this, "已选: $title", Toast.LENGTH_SHORT).show()
+        // 旧预览 UI 先撤下(折线逐引用 remove, 卡片收起), 等新预览发布再画
+        clearPreviewLines()
+        renderedRef = null
+        cardBox.removeAllViews()
+        cardBox.visibility = View.GONE
+        startBtn.isEnabled = false
+        // 确认导航 SDK 初始化后发起算路(串行两策略, 成功后发布 routeOptions)
+        if (!NaviController.init(this)) {
+            Toast.makeText(this, "导航 SDK 初始化失败", Toast.LENGTH_LONG).show()
+            return
+        }
+        if (!NaviController.previewRoute(ll)) {
+            Toast.makeText(this, "算路发起失败", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "算路中…", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    // ---------------- 预览态渲染(卡片 + 折线, 由 previewPoll 驱动) ----------------
+
+    /**
+     * 同步预览 UI 与 NaviController 数据:
+     * 导航中 -> 收起卡片/折线(地图只留蓝点+marker); 无预览 -> 收起并提示错误;
+     * 有预览 -> 重画卡片与折线。seqChanged=true 时才弹错误 Toast(防轮询重复弹)。
+     */
+    private fun syncPreviewUi(seqChanged: Boolean) {
+        val opts = NaviController.routeOptions
+        if (NaviController.isNavigating()) {
+            cardBox.visibility = View.GONE
+            clearPreviewLines()
+            renderedRef = null
+            startBtn.isEnabled = false
+            return
+        }
+        startBtn.isEnabled = opts.isNotEmpty()
+        if (opts.isEmpty()) {
+            cardBox.visibility = View.GONE
+            clearPreviewLines()
+            renderedRef = null
+            if (seqChanged) {
+                NaviController.previewError?.let {
+                    Toast.makeText(this, it, Toast.LENGTH_SHORT).show()
+                }
+            }
+            return
+        }
+        renderCards(opts)
+        renderPreviewLines(opts)
+    }
+
+    /** 重建策略卡片: 每策略一张, 选中态变色; 点卡片 = 切选中 + seq++(触发 T4 全量重发) */
+    private fun renderCards(opts: List<NaviController.RouteOption>) {
+        cardBox.visibility = View.VISIBLE
+        cardBox.removeAllViews()
+        val sel = NaviController.selectedRouteIndex
+        val density = resources.displayMetrics.density
+        opts.forEachIndexed { i, o ->
+            val isSel = i == sel
+            val tv = TextView(this).apply {
+                text = formatCard(o)
+                setTextColor(if (isSel) COLOR_SEL_FG else COLOR_NORM_FG)
+                background = GradientDrawable().apply {
+                    cornerRadius = 8 * density
+                    setColor(if (isSel) COLOR_SEL_BG else COLOR_NORM_BG)
+                }
+                setPadding(
+                    (12 * density).toInt(), (8 * density).toInt(),
+                    (12 * density).toInt(), (8 * density).toInt()
+                )
+                setOnClickListener {
+                    NaviController.selectedRouteIndex = i
+                    NaviController.routePreviewSeq++   // 页面/T4 都靠 seq 感知: 全量重发
+                    seenPreviewSeq = NaviController.routePreviewSeq
+                    syncPreviewUi(false)               // 本地立即重画(轮询兜底)
+                }
+            }
+            val lp = android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+            lp.topMargin = (4 * density).toInt()
+            cardBox.addView(tv, lp)
+        }
+    }
+
+    /** 卡片文本: "推荐  25min  12.3km"; SDK 失败(-1)的字段显示 "?" */
+    private fun formatCard(o: NaviController.RouteOption): String {
+        val t = if (o.timeSec >= 0) "${o.timeSec / 60}min" else "min?"
+        val d = if (o.lengthM >= 0) "%.1fkm".format(o.lengthM / 1000.0) else "km?"
+        return "${o.label}  $t  $d"
+    }
+
+    /**
+     * 重画预览折线: 先画未选(灰), 最后画选中(蓝) —— 后画者在上, 选中线永远最顶层;
+     * 换路线/换选中都是旧引用 remove 再重画, 不用 aMap.clear(会清 T2 的 marker/蓝点)。
+     */
+    private fun renderPreviewLines(opts: List<NaviController.RouteOption>) {
+        val map = aMap ?: return
+        clearPreviewLines()
+        val sel = NaviController.selectedRouteIndex
+        opts.forEachIndexed { i, o ->
+            if (i != sel) drawRouteLine(map, o, COLOR_LINE_GRAY, 1f)
+        }
+        opts.forEachIndexed { i, o ->
+            if (i == sel) drawRouteLine(map, o, COLOR_LINE_BLUE, 2f)
+        }
+        // 相机只在路线集真正更换时 fitBounds; 点卡片切换(引用不变)不动相机, 避免镜头跳动
+        if (renderedRef !== opts) {
+            renderedRef = opts
+            fitRouteBounds(map, opts)
+        }
+    }
+
+    /** 画一条路线折线(10px 宽, zIndex 控制叠放) */
+    private fun drawRouteLine(map: AMap, o: NaviController.RouteOption, color: Int, z: Float) {
+        val line = map.addPolyline(
+            PolylineOptions()
+                .addAll(o.points.map { LatLng(it.first, it.second) })
+                .width(10f)
+                .color(color)
+                .zIndex(z)
+        )
+        previewLines.add(line)
+    }
+
+    /** 预览折线逐条 remove(禁 aMap.clear, 保住 marker 与定位蓝点) */
+    private fun clearPreviewLines() {
+        previewLines.forEach { it.remove() }
+        previewLines.clear()
+    }
+
+    /** 镜头 fit 所有路线点(LatLngBounds.builder() 静态工厂 + include/build, 2.0.1 起) */
+    private fun fitRouteBounds(map: AMap, opts: List<NaviController.RouteOption>) {
+        val builder = LatLngBounds.builder()
+        opts.forEach { o -> o.points.forEach { builder.include(LatLng(it.first, it.second)) } }
+        try {
+            map.moveCamera(CameraUpdateFactory.newLatLngBounds(builder.build(), 80))
+        } catch (e: Exception) {
+            Log.w(TAG, "fitBounds: ${e.message}")
+        }
     }
 
     /** 统一渲染 ListView(空列表给占位行, 不给空白页) */
@@ -377,5 +579,14 @@ class NaviActivity : Activity() {
         private const val DEBOUNCE_MS = 300L   // 提词防抖
         private const val MODE_TIPS = 0        // ListView 当前显示提词候选
         private const val MODE_POI = 1         // ListView 当前显示关键字 POI 结果
+        private const val POLL_MS = 500L       // 预览态轮询周期(routePreviewSeq/导航态)
+
+        // 预览配色(ARGB; toInt() 不能进 const val, 用普通 val)
+        private val COLOR_LINE_BLUE = 0xFF0091FF.toInt()   // 选中路线(高德蓝)
+        private val COLOR_LINE_GRAY = 0xFF9E9E9E.toInt()   // 未选路线
+        private val COLOR_SEL_BG = 0xFF1E6FFF.toInt()      // 卡片选中背景
+        private val COLOR_NORM_BG = 0xFFEFEFEF.toInt()     // 卡片未选背景
+        private val COLOR_SEL_FG = 0xFFFFFFFF.toInt()      // 卡片选中文字
+        private val COLOR_NORM_FG = 0xFF222222.toInt()     // 卡片未选文字
     }
 }
