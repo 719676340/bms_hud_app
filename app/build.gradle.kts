@@ -60,8 +60,9 @@ android {
 dependencies {
     // 高德定位 SDK(融合定位: GPS+基站+WiFi+传感器, 返回融合后的速度)
     implementation("com.amap.api:location:6.4.2")
-    // 高德导航 SDK(自建导航: 算路+实时转向回调, 不带地图 UI 的纯数据用法)
-    implementation("com.amap.api:navi:9.3.0")
+    // 高德导航 SDK(自建导航: 算路+实时转向回调)。纯 navi 包 Maven Central 只有
+    // 1.9.x 老版, 用 navi-3dmap 绑定包(含3D地图, APK 增量~25MB, 自用可接受)
+    implementation("com.amap.api:navi-3dmap:9.5.0_3dmap9.5.0")
     // 高德搜索 SDK(目的地 POI 关键字搜索)
-    implementation("com.amap.api:search:9.7.2")
+    implementation("com.amap.api:search:9.7.1")
 }
