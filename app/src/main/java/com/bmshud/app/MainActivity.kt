@@ -227,15 +227,20 @@ class MainActivity : Activity() {
 
     /** 用 SimpleAdapter 渲染候选列表(每项: 名字 [品牌] RSSI / MAC) */
     private fun renderList() {
+        // 注意必须是可变列表: 旧代码 data.toMutableList().add(...) 返回的新列表
+        // 被直接丢弃, 空态提示行从未真正进过 adapter(列表一直空白无声)
         val data = candidates.map { c ->
             mapOf(
                 "line1" to "${c.name}  [${c.brand.label}]  ${c.rssi}dBm",
                 "line2" to c.address
             )
-        }
+        }.toMutableList()
         if (data.isEmpty()) {
-            // 空列表提示
-            data.toMutableList().add(mapOf(
+            // 空列表提示(扫描中/扫描完 0 条共用): 原理是板子 BLE Central 连上电池后
+            // 电池即停止广播, 手机必然扫不到 —— 单电池场景根本无需扫描, 板子会自动连;
+            // 多电池场景要先断开板子电源让电池恢复广播。文案见 R.string.list_empty,
+            // 扫描 12s 超时回调 onScanStopped -> renderList() 也走这里, 同样提示。
+            data.add(mapOf(
                 "line1" to getString(if (scanner.isScanning()) R.string.list_scanning else R.string.list_empty),
                 "line2" to ""
             ))

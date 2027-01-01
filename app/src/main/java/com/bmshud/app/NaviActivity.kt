@@ -35,6 +35,10 @@ import com.amap.api.services.help.Tip
 /**
  * NaviActivity —— 自建导航控制页: 地图 + 搜索提词 + 算路预览 + 选路导航。
  * 纯 android.app.Activity + 纯代码布局(零 XML), 与全工程风格一致。
+ * v0.7.1 UI 重排: FrameLayout 分层 —— 地图铺满底层, 顶部悬浮搜索框+候选下拉
+ * 浮层(输入时出现, 点选/清空即消失), 底部半透明容器悬浮路线卡片+导航按钮;
+ * 只改布局与浮层呈现, 搜索/算路/卡片等业务逻辑零改动(真机反馈旧版
+ * "搜索框/列表/地图各占一块把屏幕切成两半"观感差)。
  *
  * v0.7 数据流: 输入框防抖提词(Inputtips) -> 点选候选 -> Tip 带坐标直接用,
  * 无坐标则按 adcode+名称二次 POI 查询兜底 -> 地图落 marker 记目的地
@@ -134,44 +138,113 @@ class NaviActivity : Activity() {
             Log.w(TAG, "地图隐私接口: ${e.message}")
         }
 
-        // 纯代码布局(与项目零 XML 依赖风格一致): 搜索行 / 地图 / 候选列表 / 控制按钮
-        val pad = (16 * resources.displayMetrics.density).toInt()
-        val root = android.widget.LinearLayout(this).apply {
+        // 纯代码布局(与项目零 XML 依赖风格一致)。
+        // v0.7.1 重排: 旧版"搜索行/地图/候选列表/按钮"四块竖排把屏幕切成两半,
+        // 改为 FrameLayout 分层 —— MapView 铺满底层, 顶部悬浮搜索框+候选下拉浮层,
+        // 底部悬浮半透明卡片+按钮容器; 候选列表从"常驻一块"改为"输入时浮层,
+        // 点选/清空即消失"。只动布局结构与浮层呈现, 不动业务逻辑。
+        // 浮层取舍: 候选用页内 ListView 叠加在地图上层, 不用 PopupWindow ——
+        // PopupWindow 是独立窗口, 要额外处理 dismiss 时机/点外部收起/返回键/锚点定位,
+        // 生命周期还与 Activity 脱钩; 页内浮层随 Activity 走, 既有
+        // OnItemClickListener 点击链路原样复用, 回归面最小。
+        val density = resources.displayMetrics.density
+        val pad = (16 * density).toInt()
+        val root = android.widget.FrameLayout(this)
+
+        // 第 1 层(底): 地图吃满全部剩余空间, 不再与列表平分
+        mapView = MapView(this)
+        root.addView(mapView, android.widget.FrameLayout.LayoutParams(
+            android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+            android.widget.FrameLayout.LayoutParams.MATCH_PARENT))
+
+        // 第 2 层(顶): 搜索框(白底圆角悬浮卡片, 内边距放大便于点按) + 候选浮层
+        val topOverlay = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, pad)
+            setPadding(pad, pad, pad, 0)
         }
-        val row = android.widget.LinearLayout(this).apply {
+        val searchRow = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.HORIZONTAL
+            background = GradientDrawable().apply {
+                cornerRadius = 12 * density          // 圆角"悬浮卡片"观感
+                setColor(0xFFFFFFFF.toInt())
+            }
+            setPadding(pad / 2, pad / 2, pad / 2, pad / 2)
         }
         kwEdit = EditText(this).apply { hint = "输入目的地关键字, 如: 公司" }
         searchBtn = Button(this).apply { text = "搜索" }
-        row.addView(kwEdit, android.widget.LinearLayout.LayoutParams(0,
+        searchRow.addView(kwEdit, android.widget.LinearLayout.LayoutParams(0,
             android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-        row.addView(searchBtn)
-        root.addView(row)
+        searchRow.addView(searchBtn)
+        topOverlay.addView(searchRow, android.widget.LinearLayout.LayoutParams(
+            android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT))
 
-        mapView = MapView(this)
-        root.addView(mapView, android.widget.LinearLayout.LayoutParams(
-            android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        // 候选下拉浮层: 高度随内容自适应(父容器给 AT_MOST 约束, 过长时列表内部滚动),
+        // 白底圆角与搜索框连成一张下拉卡片; 默认隐藏, renderList 有内容才显示
+        listView = ListView(this).apply {
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                cornerRadius = 12 * density
+                setColor(0xFFFFFFFF.toInt())
+            }
+        }
+        topOverlay.addView(listView, android.widget.LinearLayout.LayoutParams(
+            android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = (4 * density).toInt()   // 与搜索框留一道缝, 观感为两张卡片
+        })
+        root.addView(topOverlay, android.widget.FrameLayout.LayoutParams(
+            android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+            android.view.Gravity.TOP))
 
-        // 策略卡片竖排容器(预览态可见, 导航中/无预览时 GONE)
+        // 第 3 层(底): 半透明深色底容器悬浮在地图下部, 装路线卡片 + 导航按钮
+        val bottomOverlay = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = 12 * density
+                setColor(0xB3222222.toInt())   // 半透明深色, 衬托卡片且不挡地图太多
+            }
+            val p = (12 * density).toInt()
+            setPadding(p, p, p, p)
+        }
+
+        // 策略卡片竖排容器(预览态可见, 导航中/无预览时 GONE) —— 逻辑原样, 只挪进浮层
         cardBox = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             visibility = View.GONE
         }
-        root.addView(cardBox)
-
-        listView = ListView(this)
-        root.addView(listView, android.widget.LinearLayout.LayoutParams(
-            android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
+        bottomOverlay.addView(cardBox, android.widget.LinearLayout.LayoutParams(
+            android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT))
 
         startBtn = Button(this).apply {
             text = "开始导航"
             isEnabled = false   // 仅预览路线就绪后可点(轮询里维护)
         }
         stopBtn = Button(this).apply { text = "停止导航" }
-        root.addView(startBtn)
-        root.addView(stopBtn)
+        // 按钮行: 开始/停止各占一半, 中间留缝
+        val btnRow = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+        }
+        btnRow.addView(startBtn, android.widget.LinearLayout.LayoutParams(0,
+            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        btnRow.addView(stopBtn, android.widget.LinearLayout.LayoutParams(0,
+            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            leftMargin = (8 * density).toInt()
+        })
+        bottomOverlay.addView(btnRow, android.widget.LinearLayout.LayoutParams(
+            android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = (8 * density).toInt()
+        })
+        root.addView(bottomOverlay, android.widget.FrameLayout.LayoutParams(
+            android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+            android.view.Gravity.BOTTOM).apply {
+            setMargins(pad, 0, pad, (8 * density).toInt())   // 四周留缝, 悬浮卡片观感
+        })
+
         setContentView(root)
 
         // MapView 生命周期回调(转发全套, onCreate 必须带 savedInstanceState)
@@ -369,13 +442,15 @@ class NaviActivity : Activity() {
                             adoptDest(NaviLatLng(ll.latitude, ll.longitude), hit.title ?: "?")
                         }
                     } else {
-                        // 列表模式: 关键字搜索结果进 ListView 供挑选
+                        // 列表模式: 关键字搜索结果进浮层供挑选
                         pois = items.mapNotNull { p ->
                             val ll = p.latLonPoint ?: return@mapNotNull null
                             Pair(p.title ?: "?", NaviLatLng(ll.latitude, ll.longitude))
                         }
                         mode = MODE_POI
-                        renderList(pois.map { it.first })
+                        // 空结果也给浮层提示行(rCode=1000 但无带坐标 POI 时不至于无声无息;
+                        // 浮层方案下 renderList 空=收起, 所以这里要显式给错误行)
+                        renderList(if (pois.isEmpty()) listOf("未找到相关地点") else pois.map { it.first })
                     }
                 }
             }
@@ -393,6 +468,8 @@ class NaviActivity : Activity() {
     /** 确定目的地: 落 marker + 镜头对准 + 记坐标, 并发起算路预览(不再自动导航) */
     private fun adoptDest(ll: NaviLatLng, title: String) {
         selected = ll
+        // "点选即消失": 目的地已定, 收起候选浮层(直接点提词/兜底 POI 两条链路都汇到这)
+        listView.visibility = View.GONE
         val map = aMap ?: return
         // 旧 marker 逐引用 remove(禁 aMap.clear: 会连预览折线一起清掉)后加新的
         destMarker?.remove()
@@ -542,13 +619,22 @@ class NaviActivity : Activity() {
         }
     }
 
-    /** 统一渲染 ListView(空列表给占位行, 不给空白页) */
+    /**
+     * 统一渲染候选浮层(v0.7.1 起不再常驻占屏): 有内容 -> 挂 adapter 显示;
+     * 空内容 -> 直接收起(旧版这里会塞一行"无结果"占位, 浮层方案下改为整层隐藏,
+     * "清空即消失"由 TextWatcher 的空文本分支走到这实现)。
+     * "未找到相关地点(code=…)"等错误提示行由各回调显式传入, 仍会以浮层展示。
+     */
     private fun renderList(rows: List<String>) {
-        val data = if (rows.isEmpty()) listOf(mapOf("t" to "无结果")) else rows.map { mapOf("t" to it) }
+        if (rows.isEmpty()) {
+            listView.visibility = View.GONE
+            return
+        }
         listView.adapter = SimpleAdapter(
-            this, data, android.R.layout.simple_list_item_1,
+            this, rows.map { mapOf("t" to it) }, android.R.layout.simple_list_item_1,
             arrayOf("t"), intArrayOf(android.R.id.text1)
         )
+        listView.visibility = View.VISIBLE
     }
 
     // ---------------- MapView 生命周期转发(全套五个, 9.5.0 无 onLowMemory) ----------------

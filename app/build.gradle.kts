@@ -22,8 +22,8 @@ android {
         applicationId = "com.bmshud.app"
         minSdk = 28
         targetSdk = 34
-        versionCode = 7
-        versionName = "0.7.0"
+        versionCode = 8
+        versionName = "0.7.1"
 
         // 高德定位 KEY: 从 local.properties 或环境变量读, 不硬编码进仓库
         // (自用项目也可以直接把 KEY 写在这里)
