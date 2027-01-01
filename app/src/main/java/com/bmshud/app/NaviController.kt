@@ -157,8 +157,10 @@ object NaviController {
             }
         }
 
-        override fun onCalculateRouteFailure(errorInfo: Int) {
-            Log.w(TAG, "算路失败 code=$errorInfo")
+        override fun onCalculateRouteFailure(
+            result: com.amap.api.navi.model.AMapCalcRouteResult?
+        ) {
+            Log.w(TAG, "算路失败 code=${result?.errorCode}")
         }
 
         /** 每秒导航状态: 转向图标 + 距下一路口 —— HUD 的数据源 */
