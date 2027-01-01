@@ -151,6 +151,10 @@ class HudService : Service() {
             override fun onBattery(socPercent: Int, voltV: Float, curA: Float) {
                 batteryText = "BMS $socPercent%%  %.2fV  %.2fA".format(voltV, curA)
             }
+
+            override fun onLocationServiceOff() {
+                bleStateText = "⚠ 定位服务未开, 无法扫描板子(下拉通知栏打开定位)"
+            }
         }
         ble.start()
 

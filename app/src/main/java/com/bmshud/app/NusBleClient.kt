@@ -62,6 +62,20 @@ class NusBleClient(private val context: Context) {
 
         /** 收到板子 #b 行:电量 % / 电压 V / 电流 A(主线程回调) */
         fun onBattery(socPercent: Int, voltV: Float, curA: Float)
+
+        /** 系统定位服务关闭导致无法扫描(主线程回调; 用户需手动打开) */
+        fun onLocationServiceOff() {}
+    }
+
+    /** 系统"位置服务"总开关是否打开(与权限是两回事) */
+    private fun isLocationServiceEnabled(): Boolean {
+        return try {
+            val lm = context.getSystemService(Context.LOCATION_SERVICE) as android.location.LocationManager
+            lm.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER) ||
+                lm.isProviderEnabled(android.location.LocationManager.NETWORK_PROVIDER)
+        } catch (e: Exception) {
+            true   // 检测失败不阻塞扫描
+        }
     }
 
     var listener: Listener? = null
@@ -175,6 +189,14 @@ class NusBleClient(private val context: Context) {
             scheduleReconnect()
             return
         }
+        // Android 12+: 即使有 BLUETOOTH_SCAN 权限, 系统"位置服务"总开关关闭时
+        // BLE 扫描静默返回空(小米尤其严格)。这里显式检测并提示, 不再静默超时。
+        if (!isLocationServiceEnabled()) {
+            Log.w(TAG, "系统定位服务已关闭, BLE 扫描不可用(请下拉通知栏打开定位)")
+            handler.post { listener?.onLocationServiceOff() }
+            scheduleReconnect()
+            return
+        }
         val adapter = btManager.adapter
         if (adapter == null || !adapter.isEnabled) {
             Log.w(TAG, "蓝牙未开启,稍后重试")
@@ -190,6 +212,8 @@ class NusBleClient(private val context: Context) {
         scanning = true
         val settings = ScanSettings.Builder()
             .setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY)
+            .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+            .setLegacy(false)   // 同时收 legacy 和扩展广播
             .build()
         try {
             // 不加扫描过滤,回调里手动匹配"名字含 ESP-HUD":各家广播名写法不一,手动更稳
