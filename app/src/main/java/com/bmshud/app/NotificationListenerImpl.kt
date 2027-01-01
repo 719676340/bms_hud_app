@@ -21,6 +21,10 @@ class NotificationListenerImpl : NotificationListenerService() {
     companion object {
         private const val TAG = "NotifListener"
 
+        /** 两路导航数据源(自建导航 SDK / 通知监听)的统一轻量载体:
+         *  HudService 的节拍只认这个形状, 不关心数据从哪来 */
+        data class NavInfoLite(val turn: HudProtocol.TurnDir?, val distM: Int?)
+
         /** 最新一次解析结果(null = 无活跃导航通知),HudService/MainActivity 随时可读 */
         @Volatile
         var latestNav: NavNotificationParser.NavInfo? = null

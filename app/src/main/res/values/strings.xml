@@ -34,4 +34,5 @@
     <string name="nav_current_fmt">当前导航: %1$s / %2$dm</string>
     <string name="btn_test_nav">测试: 右转120m</string>
     <string name="btn_test_clear">清除导航显示</string>
+    <string name="btn_navi">3. 导航(输入目的地, 自建导航)</string>
 </resources>

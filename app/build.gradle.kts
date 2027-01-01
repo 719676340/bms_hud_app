@@ -59,6 +59,9 @@ android {
 
 dependencies {
     // 高德定位 SDK(融合定位: GPS+基站+WiFi+传感器, 返回融合后的速度)
-    // 仓库: https://repo1.maven.org/maven2/ 上的官方镜像(com.amap.api:location)
     implementation("com.amap.api:location:6.4.2")
+    // 高德导航 SDK(自建导航: 算路+实时转向回调, 不带地图 UI 的纯数据用法)
+    implementation("com.amap.api:navi:9.3.0")
+    // 高德搜索 SDK(目的地 POI 关键字搜索)
+    implementation("com.amap.api:search:9.7.2")
 }

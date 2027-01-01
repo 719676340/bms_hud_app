@@ -62,6 +62,11 @@ class HudService : Service() {
         override fun run() {
             val now = System.currentTimeMillis()
 
+            // 速度源: 导航激活时用导航 SDK 回调速度(与导航同源, 最准)
+            if (NaviController.latest.active) {
+                gpsKmh = NaviController.latest.speedKmh
+                lastGpsMs = now
+            }
             // 停更 5s 视为停车(隧道/室内定位丢失时不至于卡在 25km/h)
             if (lastGpsMs != 0L && now - lastGpsMs > 5000L) gpsKmh = 0f
             // 定位状态文本(主界面显示): 速度/精度/是否停更
@@ -69,7 +74,16 @@ class HudService : Service() {
                       else if (now - lastGpsMs > 5000L) "定位: 停更 ${((now - lastGpsMs) / 1000)}s (已归零)"
                       else "定位: %.1f km/h  精度±%.0fm".format(gpsKmh, gpsAccM)
 
-            val nav = NotificationListenerImpl.latestNav
+            // 数据源: 自建导航(高德 SDK, 优先) / 通知监听(备用)。导航激活时用 SDK 数据
+            val nav = if (NaviController.latest.active) {
+                val st = NaviController.latest
+                val dir = HudProtocol.TurnDir.entries.firstOrNull { it.code == st.turnCode }
+                if (dir == null) null else NotificationListenerImpl.NavInfoLite(dir, st.distM)
+            } else {
+                NotificationListenerImpl.latestNav?.let {
+                    NotificationListenerImpl.NavInfoLite(it.turn, it.distM)
+                }
+            }
 
             // 速度:变化 >0.5 km/h 才发, 且至少每 3s 强制刷一次(防小幅波动卡旧值)
             val speedChanged = lastSpeedSent.isNaN() || abs(gpsKmh - lastSpeedSent) > 0.5f

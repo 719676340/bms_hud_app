@@ -53,6 +53,12 @@
             </intent-filter>
         </activity>
 
+        <!-- 自建导航控制页(高德导航 SDK) -->
+        <activity
+            android:name=".NaviActivity"
+            android:exported="false"
+            android:label="导航" />
+
         <!-- 通知监听:系统绑定,需用户在"通知使用权"页手动授权 -->
         <service
             android:name=".NotificationListenerImpl"

@@ -50,6 +50,13 @@
         android:layout_marginTop="4dp"
         android:text="@string/btn_scan_battery" />
 
+    <Button
+        android:id="@+id/btnNavi"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:text="@string/btn_navi" />
+
     <ListView
         android:id="@+id/listBattery"
         android:layout_width="match_parent"

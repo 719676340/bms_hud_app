@@ -98,6 +98,11 @@ class MainActivity : Activity() {
             }
         }
 
+        // 自建导航入口(高德导航 SDK)
+        findViewById<Button>(R.id.btnNavi).setOnClickListener {
+            startActivity(android.content.Intent(this, NaviActivity::class.java))
+        }
+
         // 电池扫描
         scanner.listener = object : BmsScanner.Listener {
             override fun onListChanged(list: List<BmsScanner.Candidate>) {
