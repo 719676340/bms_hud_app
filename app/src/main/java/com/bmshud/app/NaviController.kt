@@ -160,6 +160,11 @@ object NaviController {
             Log.w(TAG, "算路失败 code=${result?.errorCode}")
         }
 
+        @Deprecated("Deprecated in Java")
+        override fun onCalculateRouteFailure(errorInfo: Int) {
+            // 旧签名兜底(9.5.0 里同为抽象方法)
+        }
+
         /** 每秒导航状态: 转向图标 + 距下一路段剩余距离 —— HUD 的数据源 */
         override fun onNaviInfoUpdate(naviInfo: com.amap.api.navi.model.NaviInfo?) {
             if (naviInfo == null) return
