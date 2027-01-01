@@ -27,8 +27,8 @@ object NavNotificationParser {
         val timeMs: Long                  // 解析时刻
     )
 
-    /** 已知导航 App 包名(命中即信任为导航通知) */
-    private val NAV_PACKAGES = setOf(
+    /** 已知导航 App 包名(命中即信任为导航通知)。public: 监听器也用它过滤白名单 */
+    val NAV_PACKAGES_PUB = setOf(
         "com.autonavi.minimap",   // 高德地图
         "com.baidu.BaiduMap",     // 百度地图
         "com.tencent.map"         // 腾讯地图(顺手支持)
@@ -107,7 +107,7 @@ object NavNotificationParser {
 
     /** 是否像导航通知:包名白名单直通;否则要求"转向词+距离"同时出现或含"导航"字样 */
     private fun looksLikeNavigation(packageName: String?, combined: String): Boolean {
-        if (packageName in NAV_PACKAGES) return true
+        if (packageName in NAV_PACKAGES_PUB) return true
         return combined.contains("导航") ||
             (TURN_KEYWORDS.any { it.first in combined } && DIST_RE.containsMatchIn(combined))
     }

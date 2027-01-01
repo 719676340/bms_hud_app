@@ -26,4 +26,10 @@
 %4$s</string>
     <string name="list_scanning">扫描中…</string>
     <string name="list_empty">未发现电池保护板(确认电池已上电)</string>
+    <string name="nav_debug_title">导航通知校准(开发用, 校准后移除)</string>
+    <string name="nav_debug_empty">等待通知…</string>
+    <string name="nav_listener_off">⚠ 通知使用权未授予(点按钮 1 勾选本应用, 可能需重启 App)</string>
+    <string name="nav_listener_on">通知监听: 已连接</string>
+    <string name="nav_current_none">当前导航: 无</string>
+    <string name="nav_current_fmt">当前导航: %1$s / %2$dm</string>
 </resources>

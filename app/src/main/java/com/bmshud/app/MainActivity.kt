@@ -32,6 +32,7 @@ class MainActivity : Activity() {
     private lateinit var scanBtn: Button
     private lateinit var unbindBtn: Button
     private lateinit var listView: ListView
+    private lateinit var navDebugView: TextView
     private val uiHandler = Handler(Looper.getMainLooper())
     private lateinit var scanner: BmsScanner
 
@@ -59,6 +60,7 @@ class MainActivity : Activity() {
             scanBtn.setText(
                 if (scanner.isScanning()) R.string.btn_scan_stop else R.string.btn_scan_battery
             )
+            renderNavDebug()
             uiHandler.postDelayed(this, 1000)
         }
     }
@@ -73,6 +75,7 @@ class MainActivity : Activity() {
         scanBtn = findViewById(R.id.btnScanBattery)
         unbindBtn = findViewById(R.id.btnUnbind)
         listView = findViewById(R.id.listBattery)
+        navDebugView = findViewById(R.id.tvNavDebug)
         scanner = BmsScanner(this)
 
         // 跳系统「通知使用权」授权页,需用户手动勾选本应用
@@ -169,6 +172,27 @@ class MainActivity : Activity() {
             renderBindStatus()
             Toast.makeText(this, R.string.unbind_sent, Toast.LENGTH_SHORT).show()
         }
+    }
+
+    /** 校准面板: 监听状态 + 当前解析 + 最近 8 条通知原文 */
+    private fun renderNavDebug() {
+        val sb = StringBuilder()
+        sb.append(getString(
+            if (NotificationListenerImpl.listenerConnected) R.string.nav_listener_on
+            else R.string.nav_listener_off
+        ))
+        val nav = NotificationListenerImpl.latestNav
+        sb.append('\n').append(
+            if (nav == null) getString(R.string.nav_current_none)
+            else getString(R.string.nav_current_fmt, nav.turn?.name ?: "-", nav.distM ?: 0)
+        )
+        val raw = NotificationListenerImpl.recentRaw
+        if (raw.isEmpty()) {
+            sb.append('\n').append(getString(R.string.nav_debug_empty))
+        } else {
+            for (line in raw) sb.append('\n').append(line)
+        }
+        navDebugView.text = sb
     }
 
     private fun renderBindStatus() {
