@@ -51,8 +51,10 @@ import com.amap.api.navi.model.NaviPoi
  *       pathRetainTime 路线剩余时间秒(未标注驾车限制); 负值一律当未知。
  *   - AMapNaviLocation.getCoord() -> NaviLatLng(无 getLat/getLon),
  *     再经 NaviLatLng.getLatitude()/getLongitude() 取经纬度;
- *     getSpeed() javadoc 标注单位"公里/小时"(v0.6 代码按 m/s 处理了,
- *     本单不动既有 #v 语义, 待真机校准)。
+ *     getSpeed() 返回值就是 km/h(javadoc 标注"公里/小时", 用户 2027-01-01
+ *     真机确认; v0.6 误按 m/s ×3.6 导致车速虚高, 已修复)。注意与定位 SDK 的
+ *     AMapLocation(Android Location 契约, m/s, AmapSpeedSource 里 ×3.6
+ *     才正确)不是同一个类。
  *
  * v0.7 数据流: 选点 -> previewRoute(串行 SINGLE/MULTIPLE 两轮算路, 每轮
  * onSuccess 先深拷贝路径快照再发起下一轮, AMapNavi 单实例只保留当前路径)
@@ -446,16 +448,17 @@ object NaviController {
         /** 逐点定位(导航中): 速度 + 逐点坐标(供 T4 发 #p) */
         override fun onLocationChange(location: com.amap.api.navi.model.AMapNaviLocation?) {
             if (location == null) return
-            // 注意: getSpeed() javadoc 标注单位 km/h, v0.6 代码按 m/s 处理(×3.6),
-            // 本单不动既有 #v 语义, 待真机校准(见类头核对结论)
-            val kmh = location.speed * 3.6f
             if (latest.active) {
-                // 经纬度从 getCoord()->NaviLatLng.getLatitude()/getLongitude() 取(无 getLat/getLon)
-                val c = location.coord
+                // getSpeed() 返回值就是 km/h(官方 javadoc 标注"公里/小时";
+                // 用户 2027-01-01 真机确认)——v0.6 曾误按 m/s 再乘 3.6 导致车速
+                // 虚高 3.6 倍, 已去除换算, 停更/节流语义保持不变。
+                // 注意区分: 这是导航 SDK 的 AMapNaviLocation, 与定位 SDK 的
+                // AMapLocation(继承 Android Location 契约, m/s, AmapSpeedSource
+                // 里 ×3.6 才正确)不是同一个类, 不要互相"修正"。
                 latest = latest.copy(
-                    speedKmh = kmh,
-                    curLat = c?.latitude,
-                    curLon = c?.longitude
+                    speedKmh = location.speed,
+                    curLat = location.coord?.latitude,
+                    curLon = location.coord?.longitude
                 )
             }
         }
