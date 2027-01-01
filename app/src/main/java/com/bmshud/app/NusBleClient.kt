@@ -155,18 +155,15 @@ class NusBleClient(private val context: Context) {
     // ---------------- 权限助手 ----------------
 
     private fun hasConnectPermission(): Boolean =
-        Build.VERSION.SDK_INT < 31 ||
-            context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)
-                == PackageManager.PERMISSION_GRANTED
+        (Build.VERSION.SDK_INT < 31) ||
+            (context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED)
 
     private fun canScan(): Boolean =
         if (Build.VERSION.SDK_INT >= 31) {
-            context.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN)
-                == PackageManager.PERMISSION_GRANTED
+            (context.checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED)
         } else {
             // API 30 及以下:扫描结果依赖定位权限
-            context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION)
-                == PackageManager.PERMISSION_GRANTED
+            (context.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED)
         }
 
     // ---------------- 扫描与连接 ----------------
@@ -326,17 +323,8 @@ class NusBleClient(private val context: Context) {
             handler.post { pumpQueue() }
         }
 
-        // API 33+ 新签名回调
-        override fun onCharacteristicChanged(
-            g: BluetoothGatt,
-            characteristic: BluetoothGattCharacteristic,
-            value: ByteArray,
-            status: Int
-        ) {
-            handleNotify(characteristic.uuid, value)
-        }
-
-        // API <33 旧签名回调(33+ 框架在未覆写新签名时也会兼容转发到这里)
+        // 通知回调: 用旧签名(API 33+ 框架仍会转发到旧签名, 除非同时覆写了新签名;
+        // 本工程只需旧签名, 避免 compileSdk 差异导致"overrides nothing")
         @Deprecated("Deprecated in Java")
         @Suppress("DEPRECATION")
         override fun onCharacteristicChanged(
