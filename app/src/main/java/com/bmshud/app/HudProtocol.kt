@@ -64,3 +64,7 @@ object HudProtocol {
         return Battery(soc.coerceIn(0, 100), volt, cur)
     }
 }
+
+/** 两路导航数据源(自建导航 SDK / 通知监听)的统一轻量载体(顶层类, 避免
+ * companion 嵌套在不同编译单元间的解析问题)。HudService 节拍只认这个形状。 */
+data class NavInfoLite(val turn: HudProtocol.TurnDir?, val distM: Int?)

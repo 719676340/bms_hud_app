@@ -78,10 +78,10 @@ class HudService : Service() {
             val nav = if (NaviController.latest.active) {
                 val st = NaviController.latest
                 val dir = HudProtocol.TurnDir.entries.firstOrNull { it.code == st.turnCode }
-                if (dir == null) null else NotificationListenerImpl.NavInfoLite(dir, st.distM)
+                if (dir == null) null else NavInfoLite(dir, st.distM)
             } else {
                 NotificationListenerImpl.latestNav?.let {
-                    NotificationListenerImpl.NavInfoLite(it.turn, it.distM)
+                    NavInfoLite(it.turn, it.distM)
                 }
             }
 

@@ -137,9 +137,7 @@ object NaviController {
     private val naviListener = object : AMapNaviListener {
 
         /** 算路成功: 自动进入实时 GPS 导航(startNavi 参数 1=实时) */
-        override fun onCalculateRouteSuccess(
-            result: com.amap.api.navi.model.AMapCalcRouteResult?
-        ) {
+        override fun onCalculateRouteSuccess(result: IntArray?) {
             Log.i(TAG, "算路成功, startNavi GPS")
             try {
                 navi?.startNavi(1)
@@ -259,7 +257,7 @@ object NaviController {
         ) {}
 
         @Deprecated("Deprecated in Java")
-        override fun notifyParallelRoadType(parallelRoadType: Int) {}
+        override fun notifyParallelRoad(parallelRoadType: Int) {}
 
         @Deprecated("Deprecated in Java")
         override fun updateAimlessModeStatistics(
