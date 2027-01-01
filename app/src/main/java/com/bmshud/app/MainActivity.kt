@@ -50,6 +50,9 @@ class MainActivity : Activity() {
         override fun run() {
             statusView.text = buildString {
                 append("BLE: ${HudService.bleStateText}")
+                if (HudService.gpsText.isNotEmpty()) {
+                    append("\n${HudService.gpsText}")
+                }
                 if (HudService.batteryText.isNotEmpty()) {
                     append("\n${HudService.batteryText}")
                 }
@@ -235,6 +238,8 @@ class MainActivity : Activity() {
         }
         if (Build.VERSION.SDK_INT >= 33) wanted += Manifest.permission.POST_NOTIFICATIONS
         wanted += Manifest.permission.ACCESS_FINE_LOCATION
+        // Android 10+: 后台持续定位要单独授权(前台服务 type=location 时可先不给, 但给了更稳)
+        if (Build.VERSION.SDK_INT >= 29) wanted += Manifest.permission.ACCESS_BACKGROUND_LOCATION
         val missing = wanted.filter {
             checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED
         }

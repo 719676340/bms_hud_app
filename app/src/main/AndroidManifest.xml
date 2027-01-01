@@ -10,6 +10,13 @@
     <!-- 定位:API 30 及以下 BLE 扫描必需;GPS 车速任何版本都需要 -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <!-- 高德定位 SDK 需要的额外权限(网络定位/后台定位/设备状态) -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <uses-permission android:name="android.permission.READ_PHONE_STATE" />
 
     <!-- 前台服务:API 34 起必须按类型追加对应权限 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
@@ -30,6 +37,11 @@
         android:allowBackup="false"
         android:label="@string/app_name"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+        <!-- 高德定位 KEY(manifestPlaceholders 注入, 值来自 gradle.properties / 环境变量) -->
+        <meta-data
+            android:name="com.amap.api.v2.apikey"
+            android:value="${AMAP_KEY}" />
 
         <!-- 极简控制台:状态 + 授权跳转 + 服务开关 -->
         <activity
@@ -57,6 +69,9 @@
             android:name=".HudService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice|location" />
+
+        <!-- 高德定位 SDK 内部 service(必须声明, 否则定位不回调) -->
+        <service android:name="com.amap.api.location.APSService" />
     </application>
 
 </manifest>

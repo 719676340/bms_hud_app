@@ -29,6 +29,8 @@ jobs:
           gradle-version: '8.2'   # 与 gradle-wrapper.properties 一致
 
       - name: Build debug APK
+        env:
+          AMAP_KEY: ${{ secrets.AMAP_KEY }}   # 高德定位 KEY(仓库 Settings -> Secrets -> Actions 添加)
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Rename APK

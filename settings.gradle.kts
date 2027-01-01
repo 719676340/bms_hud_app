@@ -12,6 +12,8 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // 高德定位 SDK 的 Maven 仓库
+        maven { url = uri("https://repo1.maven.org/maven2/") }
     }
 }
 

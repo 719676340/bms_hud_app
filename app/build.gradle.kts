@@ -8,16 +8,41 @@ android {
     namespace = "com.bmshud.app"
     compileSdk = 34
 
+    // 固定签名: 高德 KEY 绑定 SHA1, 必须每次编译用同一把钥匙(云编译不能每次新生成)
+    signingConfigs {
+        create("fixed") {
+            storeFile = file("../keystore/release.jks")
+            storePassword = "bmshud2027"
+            keyAlias = "bmshud"
+            keyPassword = "bmshud2027"
+        }
+    }
+
     defaultConfig {
         applicationId = "com.bmshud.app"
         minSdk = 28
         targetSdk = 34
-        versionCode = 3
-        versionName = "0.3.0"
+        versionCode = 4
+        versionName = "0.4.0"
+
+        // 高德定位 KEY: 从 local.properties 或环境变量读, 不硬编码进仓库
+        // (自用项目也可以直接把 KEY 写在这里)
+        val amapKey = (project.findProperty("AMAP_KEY") as String?)
+            ?: System.getenv("AMAP_KEY") ?: ""
+        manifestPlaceholders["AMAP_KEY"] = amapKey
+        buildConfigField("String", "AMAP_KEY", "\"$amapKey\"")
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.getByName("fixed")
+        }
         release {
+            signingConfig = signingConfigs.getByName("fixed")
             isMinifyEnabled = false
         }
     }
@@ -32,6 +57,8 @@ android {
     }
 }
 
-// 不引任何第三方库:BLE/定位/通知全部走 Android SDK 原生 API
 dependencies {
+    // 高德定位 SDK(融合定位: GPS+基站+WiFi+传感器, 返回融合后的速度)
+    // 仓库: https://repo1.maven.org/maven2/ 上的官方镜像(com.amap.api:location)
+    implementation("com.amap.api:location:6.4.2")
 }

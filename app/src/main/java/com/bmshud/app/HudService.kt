@@ -31,6 +31,7 @@ class HudService : Service() {
         // ---- MainActivity 轮询展示用的共享状态 ----
         @Volatile var bleStateText: String = "未启动"
         @Volatile var batteryText: String = ""
+        @Volatile var gpsText: String = "定位: 未启动"
         @Volatile var isRunning: Boolean = false
 
         /** 服务实例(运行期间非空), 供 Activity 直接发指令(电池绑定 #m) */
@@ -42,7 +43,7 @@ class HudService : Service() {
     }
 
     private val ble = NusBleClient(this)
-    private var gps: GpsSpeedSource? = null
+    private var gps: AmapSpeedSource? = null
     private val handler = Handler(Looper.getMainLooper())
 
     // ---- 节流状态 ----
@@ -52,7 +53,8 @@ class HudService : Service() {
     private var lastDistSent = -1
     private var lastClockMin = -1
     private var gpsKmh = 0f
-    private var lastGpsMs = 0L          // 最后一次拿到 GPS 速度的时刻(停更 5s 判停车)
+    private var lastGpsMs = 0L          // 最后一次拿到速度的时刻(停更 5s 判停车)
+    private var gpsAccM = 999f          // 最后一次定位精度(米, 显示用)
 
     /** 1s 节拍:节流判定后经 NusBleClient 发指令。
      *  屏幕只显示 时间/车速/电量/导航 四项(用户需求 v2), 不再发行程 #t。 */
@@ -60,8 +62,12 @@ class HudService : Service() {
         override fun run() {
             val now = System.currentTimeMillis()
 
-            // GPS 停更 5s 视为停车(隧道/室内 GPS 丢失时不至于卡在 25km/h)
+            // 停更 5s 视为停车(隧道/室内定位丢失时不至于卡在 25km/h)
             if (lastGpsMs != 0L && now - lastGpsMs > 5000L) gpsKmh = 0f
+            // 定位状态文本(主界面显示): 速度/精度/是否停更
+            gpsText = if (lastGpsMs == 0L) "定位: 等待首次 Fix..."
+                      else if (now - lastGpsMs > 5000L) "定位: 停更 ${((now - lastGpsMs) / 1000)}s (已归零)"
+                      else "定位: %.1f km/h  精度±%.0fm".format(gpsKmh, gpsAccM)
 
             val nav = NotificationListenerImpl.latestNav
 
@@ -127,16 +133,17 @@ class HudService : Service() {
         ble.start()
 
         // 2) GPS 车速源
-        gps = GpsSpeedSource(this)
-        val ok = gps?.start(object : GpsSpeedSource.Callback {
-            override fun onSpeedKmh(kmh: Float) {
+        gps = AmapSpeedSource(this)
+        val ok = gps?.start(object : AmapSpeedSource.Callback {
+            override fun onSpeedKmh(kmh: Float, accuracyM: Float) {
                 gpsKmh = kmh
                 lastGpsMs = System.currentTimeMillis()
+                gpsAccM = accuracyM
             }
         }) ?: false
         if (!ok) {
             gps = null
-            Log.w(TAG, "GPS 车速源未启动(缺定位权限或 GPS 未开)")
+            Log.w(TAG, "高德定位未启动(缺定位权限)"); gpsText = "定位: 无权限"
         }
 
         // 3) 启动 1s 节拍
