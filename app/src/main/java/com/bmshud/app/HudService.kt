@@ -19,7 +19,11 @@ import kotlin.math.abs
  * 2. 读 NotificationListenerImpl.latestNav(通知解析缓存);
  * 3. 1s 节拍 + 节流:速度变化 >1 km/h 才发 #v;转向变化才发 #n;
  *    距离变化才发 #d;行程累计变化 >0.1 km 才发 #t;时钟每逢整分钟发 #c;
- * 4. 板子每 2s 回传 #b 行 → 缓存到 companion,MainActivity 轮询展示。
+ * 4. 板子每 2s 回传 #b 行 → 缓存到 companion,MainActivity 轮询展示;
+ * 5. v0.7 地图指令(PROTOCOL_V2 §4,同在 1s tick 内追加,与 v1 分支零交叉):
+ *    routePreviewSeq 变化 → 全量 #G+19~64 条 #g+#p 同 tick 连续入队;
+ *    导航中位置像素变化才发 #p(≤1 条/秒);导航退出发 #R 一次;
+ *    #D/#e 各 10s 节流。
  */
 class HudService : Service() {
 
@@ -27,6 +31,9 @@ class HudService : Service() {
         private const val TAG = "HudService"
         private const val CHANNEL_ID = "hud_foreground"
         private const val NOTIF_ID = 1
+
+        /** #D/#e 重发节流窗(PROTOCOL_V2 §4: 各 10s 节流, 数据无效不发) */
+        private const val REMAIN_RESEND_MS = 10000L
 
         // ---- MainActivity 轮询展示用的共享状态 ----
         @Volatile var bleStateText: String = "未启动"
@@ -55,6 +62,13 @@ class HudService : Service() {
     private var gpsKmh = 0f
     private var lastGpsMs = 0L          // 最后一次拿到速度的时刻(停更 5s 判停车)
     private var gpsAccM = 999f          // 最后一次定位精度(米, 显示用)
+
+    // ---- v0.7 地图发送状态(v2 指令, 与上方 v1 节流字段互不读写) ----
+    private var lastMapSeqSent = 0L     // 最近一次实际全量发出的 routePreviewSeq(未发出不记, 断连后补发)
+    private var lastPosSentX = -1       // 最近实际入队的 #p 像素坐标(-1=从未发过)
+    private var lastPosSentY = -1
+    private var lastRemainSentMs = 0L   // 最近一次 #D/#e 实际入队时刻(10s 节流)
+    private var navWasActive = false    // 导航活性边沿检测: active→false 发 #R
 
     /** 1s 节拍:节流判定后经 NusBleClient 发指令。
      *  屏幕只显示 时间/车速/电量/导航 四项(用户需求 v2), 不再发行程 #t。 */
@@ -115,8 +129,122 @@ class HudService : Service() {
                 lastClockMin = minuteOfDay
             }
 
+            // ==================== v0.7 地图指令(v2, PROTOCOL_V2 §4) ====================
+            // 追加在既有 tick 内, 与上方 #v/#n/#d/#c 分支零交叉:只读 NaviController
+            // 与 ble, 节流状态全部用下方 v0.7 独立字段, v1 逻辑一行未动。
+
+            val stNow = NaviController.latest
+            var fullMapSentThisTick = false
+
+            // 1) 全量位图: routePreviewSeq 变化(算路成功/卡片切换/停止等, T3 交接语义:
+            //    seq++ = "选中路线集已变化, 需全量重发")且 BLE 已 CONNECTED 才发。
+            //    #G + 全部 #g + #p 必须同一 tick 连续入队(队列容量 128 ≥ MTU23 时 66 条,
+            //    FIFO 保序 → 固件流式拼接不出乱序), 禁止拆到多个 tick。
+            val seq = NaviController.routePreviewSeq
+            // 注: seq 与 routeOptions 是两次 @Volatile 读, 间隙里若恰好发生新一轮发布,
+            // 会出现"新路线配旧 seq"的一次全量发送; 因发布必 seq++, 下个 tick 会按新
+            // seq 再发一次 —— 最坏=相邻 1s 重复全量, 固件按序覆盖, 无害, 不加锁。
+            if (seq != lastMapSeqSent && ble.state == NusBleClient.State.CONNECTED) {
+                val pts = currentSelectedPoints()
+                if (pts != null) {
+                    val curLat = stNow.curLat
+                    val curLon = stNow.curLon
+                    val cur = if (curLat != null && curLon != null) Pair(curLat, curLon) else null
+                    val r = MinimapEncoder.encode(pts, cur)
+                    ble.sendLine(HudProtocol.toMapHeaderLine(HudProtocol.MAP_W, HudProtocol.MAP_H))
+                    val chunk = HudProtocol.mapChunkSize(ble.effectiveMtu)
+                    var pieces = 0
+                    var sentBytes = 0
+                    var i = 0
+                    while (i < HudProtocol.MAP_BYTES) {
+                        val end = minOf(i + chunk, HudProtocol.MAP_BYTES)
+                        ble.sendLine(HudProtocol.toMapChunkLine(r.bytes.copyOfRange(i, end)))
+                        pieces++
+                        sentBytes += end - i
+                        i = end
+                    }
+                    if (r.hasPos) {
+                        ble.sendLine(HudProtocol.toPosLine(r.posX, r.posY))
+                        lastPosSentX = r.posX
+                        lastPosSentY = r.posY
+                    } else {
+                        lastPosSentX = -1
+                        lastPosSentY = -1
+                    }
+                    lastMapSeqSent = seq   // 只有实际发出才记: 断连期间的 seq 变更在重连后补发
+                    fullMapSentThisTick = true
+                    // 验收日志: 片数 = ceil(512/chunk)(MTU23→64 片 / 185→19 片), 字节合计 512
+                    Log.i(TAG, "[MAP] 全量位图入队: seq=$seq chunk=$chunk B/片 片数=$pieces 位图字节=$sentBytes mtu=${ble.effectiveMtu} pos=${if (r.hasPos) "(${r.posX},${r.posY})" else "无"}")
+                }
+            }
+
+            // 2) 逐秒位置点: 导航中且逐点坐标有效, 投影像素与上次不同才发
+            //    (tick 1s 一次 → ≤1 条/秒天然满足; 全量位图的 tick 已内嵌 #p, 跳过防重复)。
+            //    投影必须走 MinimapEncoder.projectInto(与位图编码同一公式, 禁两处各写一套)。
+            if (stNow.active && !fullMapSentThisTick) {
+                val curLat = stNow.curLat
+                val curLon = stNow.curLon
+                if (curLat != null && curLon != null) {
+                    val pts = currentSelectedPoints()
+                    if (pts != null) {
+                        val p = MinimapEncoder.projectInto(pts, Pair(curLat, curLon))
+                        if (p.first != lastPosSentX || p.second != lastPosSentY) {
+                            // 未实际入队(BLE 未连)不记"已发", 重连后坐标一变即补发
+                            if (ble.sendLine(HudProtocol.toPosLine(p.first, p.second))) {
+                                lastPosSentX = p.first
+                                lastPosSentY = p.second
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3) 导航退出(active→false 边沿, 覆盖 stop 与导航结束)→ 发 #R 清固件缩略图一次。
+            //    发送失败(BLE 未连)保留边沿状态, 之后每 tick 重试, 入队成功一次即清。
+            if (navWasActive && !stNow.active) {
+                if (ble.sendLine(HudProtocol.toMapClearLine())) {
+                    navWasActive = false
+                    lastPosSentX = -1
+                    lastPosSentY = -1
+                    Log.i(TAG, "[MAP] 导航退出, #R 已入队")
+                }
+            } else if (stNow.active) {
+                navWasActive = true
+            }
+
+            // 4) 剩余里程/时间: 各 10s 节流, 数据无效(T3 已把负值防御为 null)不发。
+            //    加 latest.active 门: 预览态会残留上一程 pathRemain(T3 previewRoute 不清),
+            //    非导航期间不发, 防陈旧 #D 刷固件导航活性时间戳。
+            if (stNow.active && now - lastRemainSentMs >= REMAIN_RESEND_MS) {
+                val remainM = stNow.pathRemainM
+                val remainSec = stNow.pathRemainSec
+                if (remainM != null || remainSec != null) {
+                    var anySent = false
+                    if (remainM != null && ble.sendLine(HudProtocol.toRemainKmLine(remainM / 1000f))) {
+                        anySent = true
+                    }
+                    if (remainSec != null && ble.sendLine(HudProtocol.toRemainMinLine(remainSec / 60))) {
+                        anySent = true
+                    }
+                    // 至少一条实际入队才记节流时刻, 避免断连期间空转烧掉 10s 窗口
+                    if (anySent) {
+                        lastRemainSentMs = now
+                        Log.i(TAG, "[MAP] #D/#e 入队: remainM=$remainM remainSec=$remainSec")
+                    }
+                }
+            }
+
             handler.postDelayed(this, 1000L)
         }
+    }
+
+    /** 当前选中路线的坐标列(全量位图与逐秒 #p 共用同一取法, 保证投影基准一致):
+     *  按 selectedRouteIndex 取选中策略, 越界守卫回退第一条; 无路线/空坐标返回 null。 */
+    private fun currentSelectedPoints(): List<Pair<Double, Double>>? {
+        val opts = NaviController.routeOptions
+        if (opts.isEmpty()) return null
+        val opt = opts.getOrNull(NaviController.selectedRouteIndex) ?: opts.first()
+        return opt.points.takeIf { it.isNotEmpty() }
     }
 
 
