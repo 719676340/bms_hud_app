@@ -344,8 +344,18 @@ class HudService : Service() {
                             composeAnchorLat = cLat
                             composeAnchorLon = cLon
                             composeAnchorValid = true
+                            // 竞态守卫(P4 返修 R-epoch): 捕获发起时的 seq, 在途窗口
+                            // (最长 4s)内若偏航重算/快速切卡片/stop 使 seq++ —— 本轮
+                            // 合成属旧路线旧锚点, 回调时直接丢弃, 防止覆盖刚发出的
+                            // 新鲜折线位图(#p 基准也会错位到旧锚点, 12s 后才自愈)。
+                            // seq 单调递增, 变了即过期; stop 也 seq++ 故一并覆盖。
+                            val seqAtLaunch = NaviController.routePreviewSeq
                             Log.i(TAG, "[MAP] 发起底图合成: 12s节拍 自锚点位移=%.0fm".format(movedM))
                             MapBitmapComposer.composeAsync(pts, Pair(cLat, cLon)) { r, src ->
+                                if (NaviController.routePreviewSeq != seqAtLaunch) {
+                                    Log.i(TAG, "[MAP] 在途合成过期(路线已变), 丢弃")
+                                    return@composeAsync
+                                }
                                 pendingMapResult = r
                                 pendingMapSource = src
                                 Log.i(TAG, "[MAP] 底图合成回调 source=$src, 下一 tick 全量入队")
