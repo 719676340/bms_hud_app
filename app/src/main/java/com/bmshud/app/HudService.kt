@@ -25,12 +25,18 @@ import kotlin.math.abs
  *    导航中位置像素变化才发 #p(≤1 条/秒);导航退出发 #R 一次;
  *    #D/#e 各 10s 节流。
  * 6. v0.8 车速滤波(死区+零速连拍+EMA,单一咽喉点在 tick 内两路汇合处);
- *    底图缩略图由 MapBitmapComposer 异步合成(静态图→瓦片→纯折线降级链,
- *    1000m 视野/1:1 采样/黑描边白芯路线/25%点阵底图, 二次返工), 导航中每 12s
+ *    底图缩略图由 MapBitmapComposer 异步合成(降级链见其类头, v0.10 起升级为
+ *    16 色三级混合, 见 7), 导航中每 12s
  *    且位移 ≥30m 触发, 产出经
  *    pendingResult 标志下一 tick 走既有全量通路入队; 逐秒 #p 的投影基准跟随
  *    最近一次全量位图来源(合成帧走 projectCur 同源投影, 纯折线帧维持
  *    MinimapEncoder.projectInto, 校正单裁决 2)。
+ * 7. v0.10 协议 v3 彩色通路(docs/PROTOCOL_V3.md): 合成器产出 16 色索引位图时
+ *    改走 #C,64,64,1 → #c 分片(76 条@MTU185 / 256 条@MTU23) → #p;跨拍流量受控
+ *    (V3-3: 每拍入队 ≤ 128-队列-4 条, cmapSentBytes 记进度, 同 generation FIFO
+ *    保序续发, 完成拍才更新 lastFullMapSource 并内嵌 #p); seq++ 作废在途彩色
+ *    分片进度与 pending(彩色/单色一视同仁); 导航退出 #R 复位双通道+清进度。
+ *    1-bit 纯折线通路(source=polyline)零改动, 仍单拍连续入队(V3-5 冲突修订 1)。
  */
 class HudService : Service() {
 
@@ -55,6 +61,13 @@ class HudService : Service() {
         private const val MAP_RECOMPOSE_MS = 12000L
         /** 自上次合成锚点移动 ≥30m 才值得重发(静止等灯不刷底图) */
         private const val MAP_RECOMPOSE_MOVE_M = 30f
+
+        // ---- v0.10 彩色位图跨拍发送(协议 v3 V3-3 流量受控) ----
+        /** 发送队列容量: 与 NusBleClient 私有 SEND_QUEUE_CAPACITY(=128)同步, 两处必须一起改 */
+        private const val SEND_QUEUE_CAPACITY = 128
+        /** 每拍跨拍配额预留项(128 - 队列长度 - 4 的"4"): 给 #v/#n/#d/#c(#D/#e)常规
+         *  指令留余量, 位图行永不把队列挤满(V3-3: 满丢最旧会毁掉位图流) */
+        private const val CMAP_QUEUE_RESERVE = 4
 
         // ---- MainActivity 轮询展示用的共享状态 ----
         @Volatile var bleStateText: String = "未启动"
@@ -110,6 +123,15 @@ class HudService : Service() {
     private var composeAnchorLat = 0.0                    // 上次合成锚点(位移 ≥30m 门)
     private var composeAnchorLon = 0.0
     private var composeAnchorValid = false                // 首次合成前无锚点 → 视为满足位移门
+
+    // ---- v0.10 彩色位图跨拍发送状态(协议 v3 V3-3, 与上方 v0.8 单拍 pending 并列) ----
+    // cmapPending 非空 = 彩色通路活动: 本幅图分拍续发, cmapSentBytes 记已入队数据
+    // 字节(0 = 连 #C 头尚未入队); 完成拍内嵌 #p、更新 lastFullMapSource 并清进度。
+    // 断连/中断时进度清零 → 下一拍从 #C 起整幅重发(固件断连后旧 RX 态已失效)。
+    // cmap* 全部只在主线程(tick/回调同线程)读写, 无需锁。
+    private var cmapPending: ColorMapResult? = null
+    private var cmapPendingSource = ""                    // 该彩色位图来源(完成拍写 lastFullMapSource)
+    private var cmapSentBytes = 0                         // 已入队数据字节(0=未开始)
 
     /** 1s 节拍:节流判定后经 NusBleClient 发指令。
      *  屏幕只显示 时间/车速/电量/导航 四项(用户需求 v2), 不再发行程 #t。 */
@@ -192,12 +214,29 @@ class HudService : Service() {
             // 1) 全量位图: routePreviewSeq 变化(算路成功/卡片切换/偏航重算/停止等,
             //    T3 交接语义: seq++ = "选中路线集已变化, 需全量重发")【或】v0.8 合成器
             //    产出待入队(pendingMapResult 非空, 12s 底图到期), 且 BLE 已 CONNECTED。
-            //    #G + 全部 #g + #p 必须同一 tick 连续入队(队列容量 128 ≥ MTU23 时 66 条,
-            //    FIFO 保序 → 固件流式拼接不出乱序), 禁止拆到多个 tick。
+            //    1-bit 通道: #G + 全部 #g + #p 必须同一 tick 连续入队(队列容量 128 ≥
+            //    MTU23 时 66 条, FIFO 保序 → 固件流式拼接不出乱序), 禁止拆到多个 tick
+            //    (v0.10 协议 v3 V3-5 冲突修订 1: 该单拍条款只对 1-bit 通道维持;
+            //    彩色通道按 V3-3 流量受控跨拍, 见下方 else-if 分支)。
             val seq = NaviController.routePreviewSeq
             // v0.8 位图来源裁决: seq 变化 = 路线集已变, 在途合成位图(按旧路线合成)作废,
             // 用 MinimapEncoder 即时编码(v0.7 语义); 仅 pending(路线未变, 底图到期)才用合成位图。
             val seqChanged = seq != lastMapSeqSent
+            // v0.10 epoch 纪律扩展(V3-3): seq 变化 → 在途彩色分片进度与 pending 一并
+            // 作废(与 pendingMapResult 同待遇, 彩色/单色一视同仁)。已入队的半截 #c 流
+            // 固件侧永不攒满 2048B(不提交不切换显示通道), 由随后的 1-bit 全量接管。
+            if (seqChanged && (cmapPending != null || cmapSentBytes > 0)) {
+                Log.i(TAG, "[CMAP] seq 变化, 作废在途彩色位图(已入队 $cmapSentBytes/2048B)")
+                cmapPending = null
+                cmapSentBytes = 0
+            }
+            // v0.10: 彩色进度活动期间观测到断连 → 进度清零(重连后从 #C 起整幅重发)。
+            // 契约 V3-4 未定义固件断连是否保留 RX 态, 整幅重发对两种固件行为都安全
+            // (代价 ≤2KB 重传); 半截流中途续发若固件已回 IDLE 会被整段忽略, 图永不上屏。
+            if (cmapSentBytes > 0 && ble.state != NusBleClient.State.CONNECTED) {
+                Log.i(TAG, "[CMAP] 断连期间彩色进度清零(原 $cmapSentBytes/2048B), 重连后整幅重发")
+                cmapSentBytes = 0
+            }
             val hasPending = pendingMapResult != null
             // 注: seq 与 routeOptions 是两次 @Volatile 读, 间隙里若恰好发生新一轮发布,
             // 会出现"新路线配旧 seq"的一次全量发送; 因发布必 seq++, 下个 tick 会按新
@@ -244,6 +283,65 @@ class HudService : Service() {
                     // 验收日志: 片数 = ceil(512/chunk)(MTU23→64 片 / 185→19 片), 字节合计 512
                     Log.i(TAG, "[MAP] 全量位图入队: seq=$seq chunk=$chunk B/片 片数=$pieces 位图字节=$sentBytes mtu=${ble.effectiveMtu} pos=${if (r.hasPos) "(${r.posX},${r.posY})" else "无"}")
                 }
+            } else if (!seqChanged && cmapPending != null &&
+                ble.state == NusBleClient.State.CONNECTED
+            ) {
+                // ==================== v0.10 彩色通路跨拍续发(协议 v3 V3-3 流量受控) ====================
+                // 本拍配额 = 队列容量 - 当前队列长度 - 4(预留 #v/#n/#d/#c/#D/#e 常规指令),
+                // 位图行永不把队列挤满(满丢最旧会毁掉位图流)。#C 头 → #c 分片 → 完成拍
+                // #p 依 FIFO 入队, 同 generation 保序; 固件状态机流式拼接无拍边界概念
+                // (V3-3 跨拍条款), 中途拍不抑制逐秒 #p(#p 双通道通用, 接收中途照常解析)。
+                val cr = cmapPending!!
+                val chunk = HudProtocol.mapChunkSize(ble.effectiveMtu)   // #c 与 #g 同公式(57B 铁律)
+                var quota = SEND_QUEUE_CAPACITY - ble.queuedCount() - CMAP_QUEUE_RESERVE
+                var aborted = false
+                if (cmapSentBytes == 0 && quota > 0) {
+                    // 本幅图第一拍先入队 #C 头(固件清接收计数进 RX 态, pos 失效, 屏上旧图不动)
+                    if (ble.sendLine(
+                            HudProtocol.toColorHeaderLine(
+                                HudProtocol.MAP_W, HudProtocol.MAP_H, HudProtocol.PALETTE_VER
+                            )
+                        )
+                    ) {
+                        quota--
+                    } else {
+                        aborted = true
+                    }
+                }
+                while (!aborted && cmapSentBytes < HudProtocol.COLOR_MAP_BYTES && quota > 0) {
+                    val end = minOf(cmapSentBytes + chunk, HudProtocol.COLOR_MAP_BYTES)
+                    if (ble.sendLine(
+                            HudProtocol.toColorChunkLine(cr.bytes.copyOfRange(cmapSentBytes, end))
+                        )
+                    ) {
+                        cmapSentBytes = end
+                        quota--
+                    } else {
+                        // 竞态断连: 队列已被断开清理清空, 半截流作废 —— 进度清零, 下拍
+                        // 从 #C 起整幅重发(固件侧断连亦复位, 无脏状态可残留)
+                        aborted = true
+                    }
+                }
+                if (!aborted && cmapSentBytes >= HudProtocol.COLOR_MAP_BYTES) {
+                    // 完成拍: 内嵌 #p(预留 4 条配额保证放得下), 此刻才切换 #p 投影基准
+                    ble.sendLine(HudProtocol.toPosLine(cr.posX, cr.posY))
+                    lastPosSentX = cr.posX
+                    lastPosSentY = cr.posY
+                    lastFullMapSource = cmapPendingSource
+                    cmapPending = null
+                    cmapSentBytes = 0
+                    fullMapSentThisTick = true   // 本拍已内嵌 #p, 抑制逐秒 #p 防重复
+                    // 验收: 片数 = ceil(2048/chunk)(MTU185→76 片=75×27+1×23 / MTU23→256 片)
+                    Log.i(TAG, "[CMAP] 彩色位图入队完成: source=$cmapPendingSource chunk=$chunk B/片 " +
+                        "位图字节=${HudProtocol.COLOR_MAP_BYTES} mtu=${ble.effectiveMtu} " +
+                        "pos=(${cr.posX},${cr.posY})")
+                } else if (aborted) {
+                    cmapSentBytes = 0
+                    Log.i(TAG, "[CMAP] 发送中断(断连), 进度重置待下拍整幅重发")
+                } else {
+                    // 未完: 下一拍续发(同 generation 保序)
+                    Log.i(TAG, "[CMAP] 跨拍续发: 已入队 $cmapSentBytes/2048B 队列=${ble.queuedCount()}")
+                }
             }
 
             // 2) 逐秒位置点: 导航中且逐点坐标有效, 投影像素与上次不同才发
@@ -283,6 +381,10 @@ class HudService : Service() {
                 // v0.8: 退出导航即作废在途合成位图并复位节拍/锚点(下次导航首个 12s 节拍重合成);
                 // #p 投影基准回落包围盒(板上位图即将被 #R 清掉)
                 pendingMapResult = null
+                // v0.10: 在途彩色分片一并作废 + 进度清零(契约 V3-4 双通道复位:
+                // #R 清 1-bit 与彩色 valid, App 侧不再续发半截 #c 流)
+                cmapPending = null
+                cmapSentBytes = 0
                 lastFullMapSource = "polyline"
                 lastComposeMs = 0L
                 composeAnchorValid = false
@@ -323,7 +425,12 @@ class HudService : Service() {
             //    产出经 pendingMapResult 下一 tick 走上方全量通路入队。
             //    #p 1Hz 节奏不变, 投影基准跟随最近全量位图来源(见 ②); 底图请求
             //    ≤每 12s 一次; 偏航重算走 ② 的 seq++ 即时刷新。
-            if (stNow.active && now - lastComposeMs >= MAP_RECOMPOSE_MS &&
+            // v0.10: cmapPending == null 门 —— 彩色位图跨拍发送进行中不发起新合成,
+            // 防回调覆盖正在续发的 cmapPending(进度对应的字节流被换图 = 半截流错图,
+            // 必须整幅隔离)。彩色全量至多 1~4 拍发完(MTU185 → 1~2 拍), 对 12s 节拍
+            // 影响可忽略; 12s & 位移 ≥30m 节拍本身不变。
+            if (stNow.active && cmapPending == null &&
+                now - lastComposeMs >= MAP_RECOMPOSE_MS &&
                 !MapBitmapComposer.isBusy()
             ) {
                 val cLat = stNow.curLat
@@ -357,9 +464,20 @@ class HudService : Service() {
                                     Log.i(TAG, "[MAP] 在途合成过期(路线已变), 丢弃")
                                     return@composeAsync
                                 }
-                                pendingMapResult = r
-                                pendingMapSource = src
-                                Log.i(TAG, "[MAP] 底图合成回调 source=$src, 下一 tick 全量入队")
+                                // v0.10: 彩色/单色分槽 pending(闭包捕获 seq 守卫原样,
+                                // 彩色/单色一视同仁); 触发门已保证回调落点 cmapPending
+                                // 必为空(进度必为 0), 整幅替换安全。
+                                val color = r.color
+                                if (color != null) {
+                                    cmapPending = color
+                                    cmapPendingSource = src
+                                    cmapSentBytes = 0
+                                    Log.i(TAG, "[MAP] 底图合成回调 source=$src(彩色), 下一 tick #C/#c 跨拍入队")
+                                } else if (r.mono != null) {
+                                    pendingMapResult = r.mono
+                                    pendingMapSource = src
+                                    Log.i(TAG, "[MAP] 底图合成回调 source=$src(纯折线), 下一 tick 全量入队")
+                                }
                             }
                         }
                     }
