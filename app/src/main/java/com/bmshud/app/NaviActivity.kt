@@ -432,6 +432,7 @@ class NaviActivity : Activity() {
                     tips = emptyList()
                     mode = MODE_TIPS
                     renderList(emptyList())
+                    renderRecentList()   // 清空输入 -> 历史列表回归显示(HOME 态)
                     return
                 }
                 uiHandler.postDelayed(tipRunnable, DEBOUNCE_MS)
@@ -693,6 +694,8 @@ class NaviActivity : Activity() {
         val pos = LatLng(ll.latitude, ll.longitude)
         destMarker = map.addMarker(MarkerOptions().position(pos).title(title))
         map.moveCamera(CameraUpdateFactory.newLatLngZoom(pos, 15f))
+        // v0.9 历史目的地写点(T7-B): 选点即记, 不等算路结果; 仅本机存储无云端同步
+        RecentDestStore.save(this, title, ll.latitude, ll.longitude)
         Toast.makeText(this, "已选: $title", Toast.LENGTH_SHORT).show()
         // 旧预览 UI 先撤下(折线逐引用 remove, 卡片收起), 等新预览发布再画
         clearPreviewLines()
@@ -919,13 +922,52 @@ class NaviActivity : Activity() {
         }
     }
 
+    // ---------------- 历史目的地(T7-B): HOME 态读点 + 列表渲染 ----------------
+
     /**
-     * 历史目的地列表显隐(HOME 态, T7-B 提交填充): 输入框为空且有历史才显示;
-     * 输入中(候选浮层可能出来)与 PREVIEW/NAVIGATING 态一律收起。
+     * 历史目的地列表(HOME 态): 输入框为空且有历史时显示, 覆盖在地图上层;
+     * 列表项两行(名称 / 坐标+时间), 尾部固定一项"清除历史"。
+     * 点击数据项 -> adoptDest(NaviLatLng, name) 直接进预览 —— "冷启动到开始导航
+     * = 2 次点击"的主链路; 点击清除项 -> 清 SharedPreferences 并刷新。
      */
     private fun renderRecentList() {
-        // 占位: T7-B 提交里填充读取/渲染/点击逻辑
-        recentList.visibility = View.GONE
+        // 只在 HOME 态且输入框为空时出现(输入中让位给候选浮层, 天然互不干扰)
+        if (state != STATE_HOME || kwEdit.text.toString().trim().isNotEmpty()) {
+            recentList.visibility = View.GONE
+            return
+        }
+        val history = RecentDestStore.load(this)
+        if (history.isEmpty()) {
+            recentList.visibility = View.GONE
+            return
+        }
+        val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US)
+        // 行数据: 数据项两行文本 + 尾部"清除历史"项(用 t1=t2="" 的空坐标行区分)
+        val rows = history.map { d ->
+            mapOf(
+                "t1" to d.name,
+                "t2" to String.format(
+                    java.util.Locale.US, "%.4f, %.4f · %s",
+                    d.lat, d.lon, if (d.ts > 0) fmt.format(java.util.Date(d.ts)) else ""
+                )
+            )
+        } + mapOf("t1" to "清除历史", "t2" to "")
+        recentList.adapter = SimpleAdapter(
+            this, rows, android.R.layout.simple_list_item_2,
+            arrayOf("t1", "t2"), intArrayOf(android.R.id.text1, android.R.id.text2)
+        )
+        recentList.setOnItemClickListener { _, _, pos, _ ->
+            if (pos >= history.size) {
+                // 尾部"清除历史"项: 清 SharedPreferences 并刷新(收起)
+                RecentDestStore.clear(this)
+                renderRecentList()
+                Toast.makeText(this, "已清除历史目的地", Toast.LENGTH_SHORT).show()
+            } else if (pos < history.size) {
+                val d = history[pos]
+                adoptDest(NaviLatLng(d.lat, d.lon), d.name)
+            }
+        }
+        recentList.visibility = View.VISIBLE
     }
 
     /**
@@ -974,7 +1016,6 @@ class NaviActivity : Activity() {
         private const val DEBOUNCE_MS = 300L   // 提词防抖
         private const val MODE_TIPS = 0        // ListView 当前显示提词候选
         private const val MODE_POI = 1         // ListView 当前显示关键字 POI 结果
-        private const val MODE_RECENT = 2      // ListView 当前显示历史目的地(v0.9)
         private const val POLL_MS = 500L       // 预览态轮询周期(routePreviewSeq/导航态)
         private const val SCROLL_SETTLE_MS = 120L   // 横滑"静止"去抖窗(事件停 120ms 结算吸附)
 
