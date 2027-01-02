@@ -35,32 +35,47 @@ import kotlin.math.tan
  * 单飞(inFlight): 上一张未完成时跳过本轮。总耗时上限 4s: 每个请求的
  * connect/read 超时 = min(2s, 距总 deadline 剩余), 预算耗尽立即放弃并降级。
  *
- * 缩放与瓦片数学(A 节公式, 按【T5 校正单裁决 1】修正为真实 500m 视野):
- *   目标: 输出 64px 覆盖 TARGET_M=500m(输出约 7.81 m/px);
- *   瓦片级: 源窗 256×256 经 4×4 降采样 → 源窗须覆盖 500m → 源 m/px = 500/256 ≈ 1.953;
- *   z = clamp(round(log2(156543.03392·cos(lat)·256/TARGET_M)), 14, 17)
- *     (等价于 log2(EARTH·cos(lat)/1.953); lat=30° 时 ≈16; webrd style=7 支持到 17;
- *      zoom 取整量化导致实际视野在 500m 附近小幅浮动, 属整数 zoom 固有误差);
- *   静态图 zoom = z − 1: 128px 源窗同样覆盖 500m, 2× 盒式降采样回 64px 后与
- *     瓦片级视野/比例完全一致(消除来源切换的缩放跳变);
+ * 缩放与瓦片数学(按【真机可读性返工】拉远视野 500m → 2000m):
+ *   依据: z=16/565m 真机照片显示密集城区(建筑+地名+支路)大量通过道路判定,
+ *   50% 棋盘抖动后在 1-bit 屏上成一团白噪声, 2px 路线完全淹没 —— 不是阈值问题,
+ *   是视野尺度 + 墨量问题。2000m 视野下源分辨率约 31m/px, 建筑被均值化消失,
+ *   只剩主干路网细线。
+ *   目标: 输出 64px 覆盖 TARGET_M=2000m(输出约 31.25 m/px);
+ *   瓦片级: 源窗 256×256 经 4×4 降采样 → 源窗须覆盖 2000m → 源 m/px = 2000/256 = 7.8125;
+ *   z = clamp(round(log2(156543.03392·cos(lat)·256/TARGET_M)), 12, 15)
+ *     (等价于 log2(EARTH·cos(lat)/7.8125); webrd style=7 支持到 17, 钳 12..15 留裕量;
+ *      zoom 取整量化导致实际视野在 2000m 附近小幅浮动, 属整数 zoom 固有误差);
+ *   ── 演算两组(评审复核用) ──
+ *   深圳 lat=22.5°: cos=0.9238795 → 156543.03392×0.9238795 = 144626.9
+ *     ÷7.8125 = 18512.2 → log2 = 14 + log2(18512.2/16384) = 14.18 → round = 14
+ *     → 源 m/px = 144626.9/2^14 = 8.827, 源窗覆盖 2259m, 输出 35.3 m/px
+ *   北纬30° lat=30°: cos=0.866025 → 156543.03392×0.866025 = 135567.7
+ *     ÷7.8125 = 17352.7 → log2 = 14.08 → round = 14 → 输出同为 35.3 m/px
+ *   (理论上 z 恰使源=7.8125 时输出 31.25 m/px = 64px×31.25 = 2000m)
+ *   静态图 zoom = z − 1、size 128×128 保持: 128px 源窗 @ z−1 与瓦片 256px 源窗
+ *     同覆盖 2000m, 2× 盒式降采样回 64px 后输出米/像素与瓦片级完全一致;
  *   世界像素(slippy): px=(lon+180)/360·256·2^z; py=(1−ln(tan(φ)+sec(φ))/π)/2·256·2^z;
  *   高层级个别瓦片缺失: 逐片失败已记日志并跳过, 剩余片拼图仍有效(全部缺失才降级);
  *   路线投影: cur 锚定 + 各级降采样后实际米/像素的同一仿射(与路网严格对齐);
- *   [TARGET_M] 保持在常量区可调(改 500 → 其它视野, 其余推导全部随动)。
+ *   [TARGET_M] 保持在常量区可调(改 2000 → 其它视野, 其余推导全部随动)。
  *
  * 单色化(B 节写死规则):
  *   L = 0.299R + 0.587G + 0.114B; 道路 ⇔ L ≥ 190 且 (max(R,G,B)−min(R,G,B)) ≤ 24
  *   输出像素 = s×s 源像素块内道路占比 ≥ 3/16(整数化 16·cnt ≥ 3·s²; s=4 即工单
  *   "4×4 块 ≥3/16"原文, s=2 同比率)
  *   roadMask 总占比 <2% 或 >70% → 判定失效 → 降级下一级(安全网: 防整图浅色误判)
- *   终图 out(x,y) = roadMask 且 (x+y) 偶数(50% 棋盘抖动弱化底图)
+ *   底图点阵(真机可读性返工): out(x,y) = roadMask 且 x 偶且 y 偶
+ *   (25% 点阵; 原 50% 棋盘在密集城区抖成白噪声淹没路线, 减半墨量弱化底图)
  *
- * 叠加要素(C 节): 路线折线 Bresenham 连线、每点 2×2 实心(2px 粗); 位置点先
- * 6×6 清空(分离圈)再 4×4 实心。投影与 MinimapEncoder 同一仿射公式形状(线性
- * 经纬差 + y 翻转 + round + clamp), 但【锚定当前位置视野而非路线包围盒】,
- * 比例取该级底图降采样后的实际米/像素 —— 路线与路网严格对齐。
- * [projectCur] 对外暴露同源投影(T5 校正单裁决 2): 合成位图生效期间, 逐秒 #p
- * 用它投影, 消除 #p 与位图的坐标基准跳变。
+ * 叠加要素(C 节, 真机可读性返工): 绘制层次自底向上为
+ *   ① 底图 25% 点阵 → ② 路线 4×4 黑走廊(清掉底图, 黑描边) → ③ 路线 2×2 白芯
+ *   → ④ 位置点 6×6 清空(分离圈) → ⑤ 位置点 4×4 实心白。
+ *   黑描边白芯 = 折线先整条画 4×4 清走廊、再整条画 2×2 置亮, 任何底图密度下
+ *   路线都是第一视觉。投影与 MinimapEncoder 同一仿射公式形状(线性经纬差 +
+ *   y 翻转 + round + clamp), 但【锚定当前位置视野而非路线包围盒】, 比例取该级
+ *   底图降采样后的实际米/像素 —— 路线与路网严格对齐。
+ * [projectCur] 对外暴露同源投影(校正单裁决 2): 合成位图生效期间, 逐秒 #p
+ * 用它投影, 消除 #p 与位图的坐标基准跳变(随 TARGET_M 常量自动适应)。
  *
  * 静态图 URL(≤8KB 控制): paths=5,0x0000FF,1:{polyline}(weight=5/高对比深蓝/
  * 不透明, 无填充); 抽稀 = 每第 N 点取一 + 首尾必含, N = ceil(点数/380) 起步,
@@ -70,9 +85,9 @@ object MapBitmapComposer {
 
     private const val TAG = "MapComposer"
 
-    // ---- 视野与缩放(A 节, 写死) ----
-    /** 目标视野米数(校正单裁决 1: 输出 64px 覆盖此视野; 推导见类头"缩放与瓦片数学") */
-    private const val TARGET_M = 500.0
+    // ---- 视野与缩放(真机可读性返工: 2000m 视野, 演算见类头) ----
+    /** 目标视野米数(输出 64px 覆盖此视野; 推导与深圳/北纬30°演算见类头) */
+    private const val TARGET_M = 2000.0
     /** 输出位图边长 = HudProtocol.MAP_W(64) */
     private const val OUT_PX = 64
     /** 瓦片级源裁剪窗边长(256px, S=4 降采样 → 64px) */
@@ -81,14 +96,15 @@ object MapBitmapComposer {
     private const val S_TILE = 4
     /** 静态图路径降采样因子(128px → 64px) */
     private const val S_STATIC = 2
-    /** 源米/像素 = TARGET_M/SRC_PX = 500/256 ≈ 1.953(校正单裁决 1: 源窗恰好覆盖 500m;
-     *  经 4× 降采样输出 ≈7.81 m/px, 即 64px 覆盖 500m。整数 zoom 取整导致实际值小幅浮动) */
+    /** 源米/像素 = TARGET_M/SRC_PX = 2000/256 = 7.8125(源窗恰好覆盖 2000m;
+     *  经 4× 降采样输出 ≈31.25 m/px, 即 64px 覆盖 2000m。整数 zoom 取整导致实际值小幅浮动) */
     private const val M_PER_PX_SRC = TARGET_M / SRC_PX
     /** 赤道处 z=0 每像素米数(256px 瓦片, slippy 标准常数) */
     private const val EARTH_M_PER_PX_Z0 = 156543.03392
-    /** 校正单裁决 1: webrd style=7 支持到 17, 500m 视野落在高层级 */
-    private const val Z_MIN = 14
-    private const val Z_MAX = 17
+    /** 2000m 视野落在中层级(深圳/北纬30° 演算均 z=14; 钳 12..15 留纬度/取整裕量,
+     *  webrd style=7 支持到 17) */
+    private const val Z_MIN = 12
+    private const val Z_MAX = 15
     /** 纬差 1° 近似米数(仿射投影用, 与高德骑行场景精度匹配) */
     private const val M_PER_DEG_LAT = 111320.0
     /** 单片瓦片边长 256 */
@@ -138,7 +154,7 @@ object MapBitmapComposer {
      * @return 位图内像素 (0..63); 返回 null 则调用方跳过该秒 #p:
      *   - 尚无有效上下文(只有纯折线兜底帧 / 刚启动): 纯折线帧位图是包围盒投影,
      *     本函数无从对齐, 由调用方回落 MinimapEncoder.projectInto;
-     *   - 目标点投影后落在位图外(位置漂出 500m 视野, 等下一 12s 节拍重合成)。
+     *   - 目标点投影后落在位图外(位置漂出当前视野, 等下一 12s 节拍重合成)。
      */
     fun projectCur(point: Pair<Double, Double>): Pair<Int, Int>? {
         val anchor = lastAnchor ?: return null
@@ -222,9 +238,9 @@ object MapBitmapComposer {
     ): Pair<MinimapResult, String>? {
         val t0 = System.currentTimeMillis()
         try {
-            // 校正单裁决 1: zoom = 基础 z − 1 —— 128px 源窗在 z−1 下与 256px 源窗在 z
-            // 覆盖同样 500m(m/px = 2×源 1.953 ≈ 3.906), 2× 盒式降采样回 64px 后
-            // 输出米/像素与瓦片级完全一致, 消除来源切换的缩放跳变
+            // 真机可读性返工: zoom = 基础 z − 1、size 128×128 保持 —— 128px 源窗在 z−1
+            // 下与 256px 源窗在 z 覆盖同样 2000m(m/px = 2×源 7.8125 = 15.625),
+            // 2× 盒式降采样回 64px 后输出米/像素与瓦片级完全一致
             val zStatic = baseZoom(cur.first) - 1
             val url = buildStaticUrl(cur, route, zStatic, webKey)
             if (url == null) {
@@ -331,7 +347,7 @@ object MapBitmapComposer {
         val t0 = System.currentTimeMillis()
         try {
             val lat = cur.first
-            val z = baseZoom(lat)   // 钳 14..17(校正单裁决 1 公式)
+            val z = baseZoom(lat)   // 钳 12..15(真机可读性返工公式, 演算见 baseZoom)
             val cpx = lonToPx(cur.second, z)
             val cpy = latToPy(lat, z)
             val left = cpx.roundToInt() - SRC_PX / 2
@@ -387,9 +403,10 @@ object MapBitmapComposer {
     }
 
     /**
-     * 校正单裁决 1 公式: z = clamp(round(log2(156543.03392·cos(lat)·256/TARGET_M)), 14, 17)。
-     * 与 log2(EARTH·cos(lat)/M_PER_PX_SRC) 严格等价(M_PER_PX_SRC = TARGET_M/256),
-     * lat=30° 时 ≈16.08 → 16, 深圳 lat≈22.5° 时 ≈16.18 → 16。
+     * 真机可读性返工公式: z = clamp(round(log2(156543.03392·cos(lat)·256/TARGET_M)), 12, 15)。
+     * 与 log2(EARTH·cos(lat)/M_PER_PX_SRC) 严格等价(M_PER_PX_SRC = TARGET_M/256)。
+     * 演算: 深圳 lat=22.5° → 144626.9/7.8125 = 18512.2 → log2=14.18 → 14;
+     *       北纬30° lat=30° → 135567.7/7.8125 = 17352.7 → log2=14.08 → 14。
      */
     private fun baseZoom(latDeg: Double): Int =
         log2(EARTH_M_PER_PX_Z0 * cos(Math.toRadians(latDeg)) / M_PER_PX_SRC)
@@ -429,8 +446,9 @@ object MapBitmapComposer {
         for (y in 0 until OUT_PX) {
             for (x in 0 until OUT_PX) {
                 val i = y * OUT_PX + x
-                // 终图 = roadMask 且 (x+y) 偶数: 50% 棋盘抖动弱化底图(工单 B)
-                img[i] = mask[i] && ((x + y) and 1) == 0
+                // 底图 = roadMask 且 x 偶且 y 偶: 25% 点阵(真机可读性返工 —— 原 50%
+                // 棋盘在密集城区抖成白噪声淹没路线, 减半墨量弱化底图)
+                img[i] = mask[i] && (x and 1) == 0 && (y and 1) == 0
             }
         }
         overlayRouteAndPos(img, route, cur, mPerPxOut)
@@ -482,8 +500,11 @@ object MapBitmapComposer {
     }
 
     /**
-     * 叠加要素(C 节): 路线折线相邻点 Bresenham、每点 2×2 实心(2px 粗);
-     * 位置点先 6×6 清空(分离圈, 断开底图与路线)再 4×4 实心。
+     * 叠加要素(真机可读性返工): 路线 = 黑描边白芯 —— ②整条折线 4×4 黑走廊
+     * (清掉底图点阵) + ③整条折线 2×2 白芯(居中偏移 +1,+1, 四周各留 1px 黑边);
+     * 两遍分开画而非逐段交替, 否则后段黑走廊会清掉前段白芯。
+     * ④⑤ 位置点先 6×6 清空(分离圈)再 4×4 实心白(不变)。
+     * 绘制层次: ①底图 25% 点阵 → ②黑走廊 → ③白芯 → ④分离圈 → ⑤位置点。
      */
     private fun overlayRouteAndPos(
         img: BooleanArray,
@@ -492,17 +513,34 @@ object MapBitmapComposer {
         mPerPxOut: Double
     ) {
         if (route.isNotEmpty()) {
-            var prev = project(route[0].first, route[0].second, cur, mPerPxOut)
-            stamp2(img, prev.first, prev.second)
-            for (i in 1 until route.size) {
-                val p = project(route[i].first, route[i].second, cur, mPerPxOut)
-                bresenham2(img, prev.first, prev.second, p.first, p.second)
-                prev = p
-            }
+            drawRoutePolyline(img, route, cur, mPerPxOut, size = 4, v = false, off = 0)   // ② 黑走廊
+            drawRoutePolyline(img, route, cur, mPerPxOut, size = 2, v = true, off = 1)    // ③ 白芯(居中)
         }
         val pc = project(cur.first, cur.second, cur, mPerPxOut)
-        fillBox(img, pc.first - 3, pc.second - 3, 6, false)   // 6×6 清空(分离圈)
-        fillBox(img, pc.first - 2, pc.second - 2, 4, true)    // 4×4 实心位置点
+        fillBox(img, pc.first - 3, pc.second - 3, 6, false)   // ④ 6×6 清空(分离圈)
+        fillBox(img, pc.first - 2, pc.second - 2, 4, true)    // ⑤ 4×4 实心位置点
+    }
+
+    /**
+     * 整条路线折线按 size×size 章内偏移 (off,off) 盖 v 值 —— 黑走廊/白芯两遍共用
+     * 同一投影与 Bresenham 像素序, 保证白芯严格落在走廊中轴上。
+     */
+    private fun drawRoutePolyline(
+        img: BooleanArray,
+        route: List<Pair<Double, Double>>,
+        cur: Pair<Double, Double>,
+        mPerPxOut: Double,
+        size: Int,
+        v: Boolean,
+        off: Int
+    ) {
+        var prev = project(route[0].first, route[0].second, cur, mPerPxOut)
+        fillBox(img, prev.first + off, prev.second + off, size, v)
+        for (i in 1 until route.size) {
+            val p = project(route[i].first, route[i].second, cur, mPerPxOut)
+            bresenham(img, prev.first, prev.second, p.first, p.second, size, v, off)
+            prev = p
+        }
     }
 
     /**
@@ -526,8 +564,15 @@ object MapBitmapComposer {
         return x to y
     }
 
-    /** Bresenham 直线(与 MinimapEncoder 同一经典整数算法), 每步盖 2×2 实心 */
-    private fun bresenham2(img: BooleanArray, x0: Int, y0: Int, x1: Int, y1: Int) {
+    /**
+     * Bresenham 直线(与 MinimapEncoder 同一经典整数算法), 每步盖 size×size 方块
+     * (章内偏移 off,off; 4×4 黑走廊 / 2×2 白芯两遍共用), 越界由 fillBox 裁剪。
+     */
+    private fun bresenham(
+        img: BooleanArray,
+        x0: Int, y0: Int, x1: Int, y1: Int,
+        size: Int, v: Boolean, off: Int
+    ) {
         var x = x0
         var y = y0
         val dx = abs(x1 - x0)
@@ -536,7 +581,7 @@ object MapBitmapComposer {
         val sy = if (y0 < y1) 1 else -1
         var err = dx - dy
         while (true) {
-            stamp2(img, x, y)
+            fillBox(img, x + off, y + off, size, v)
             if (x == x1 && y == y1) break
             val e2 = err shl 1
             if (e2 > -dy) {
@@ -548,19 +593,6 @@ object MapBitmapComposer {
                 y += sy
             }
         }
-    }
-
-    /** 2×2 实心盖点(2px 粗), 越界像素忽略 */
-    private fun stamp2(img: BooleanArray, x: Int, y: Int) {
-        setPx(img, x, y)
-        setPx(img, x + 1, y)
-        setPx(img, x, y + 1)
-        setPx(img, x + 1, y + 1)
-    }
-
-    private fun setPx(img: BooleanArray, x: Int, y: Int) {
-        if (x < 0 || y < 0 || x >= OUT_PX || y >= OUT_PX) return
-        img[y * OUT_PX + x] = true
     }
 
     /** size×size 方块整体置 v(true=实心 / false=清空), 越界裁剪 */

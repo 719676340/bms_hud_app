@@ -26,7 +26,8 @@ import kotlin.math.abs
  *    #D/#e 各 10s 节流。
  * 6. v0.8 车速滤波(死区+零速连拍+EMA,单一咽喉点在 tick 内两路汇合处);
  *    底图缩略图由 MapBitmapComposer 异步合成(静态图→瓦片→纯折线降级链,
- *    真实 500m 视野, 校正单裁决 1), 导航中每 12s 且位移 ≥30m 触发, 产出经
+ *    2000m 视野/黑描边白芯路线/25%点阵底图, 真机可读性返工), 导航中每 12s
+ *    且位移 ≥30m 触发, 产出经
  *    pendingResult 标志下一 tick 走既有全量通路入队; 逐秒 #p 的投影基准跟随
  *    最近一次全量位图来源(合成帧走 projectCur 同源投影, 纯折线帧维持
  *    MinimapEncoder.projectInto, 校正单裁决 2)。
@@ -249,7 +250,7 @@ class HudService : Service() {
             //    (tick 1s 一次 → ≤1 条/秒天然满足; 全量位图的 tick 已内嵌 #p, 跳过防重复)。
             //    投影基准跟随最近一次全量位图来源(T5 校正单裁决 2, 消除基准跳变):
             //    - 合成位图生效(lastFullMapSource = staticmap/tile)→ MapBitmapComposer
-            //      .projectCur 同源投影(cur 锚定 500m); 越界返回 null = 位置漂出视野,
+            //      .projectCur 同源投影(cur 锚定当前视野); 越界返回 null = 位置漂出视野,
             //      该秒不发 #p(合理行为, 等下一 12s 节拍重合成);
             //    - 纯折线生效(含初始/兜底)→ 维持 MinimapEncoder.projectInto(与编码器
             //      包围盒位图同一公式)。
