@@ -22,8 +22,8 @@ android {
         applicationId = "com.bmshud.app"
         minSdk = 28
         targetSdk = 34
-        versionCode = 8
-        versionName = "0.7.1"
+        versionCode = 9
+        versionName = "0.8.0"
 
         // 只打包 arm64 库: 真机全是 arm64(小米15), 砍掉 v7a/x86 可省约 1/3 体积
         // (APK 140MB 主要是高德地图引擎的 .so, 模拟器/x86 设备用不到)
@@ -37,6 +37,13 @@ android {
             ?: System.getenv("AMAP_KEY") ?: ""
         manifestPlaceholders["AMAP_KEY"] = amapKey
         buildConfigField("String", "AMAP_KEY", "\"$amapKey\"")
+
+        // 高德 Web 服务 KEY(v0.8 静态地图底图用, 与上面的定位 KEY 是两种类型):
+        // 读 gradle property 或环境变量, CI 由 build-apk.yml 注入 secret; 空串时
+        // MapBitmapComposer 跳过静态图级直接走瓦片降级链
+        val amapWebKey = (project.findProperty("AMAP_WEB_KEY") as String?)
+            ?: System.getenv("AMAP_WEB_KEY") ?: ""
+        buildConfigField("String", "AMAP_WEB_KEY", "\"$amapWebKey\"")
     }
 
     buildFeatures {
