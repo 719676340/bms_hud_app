@@ -1,6 +1,7 @@
 package com.bmshud.app
 
 import android.app.Activity
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.location.Location
 import android.os.Bundle
@@ -12,6 +13,8 @@ import android.util.Log
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.HorizontalScrollView
+import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.SimpleAdapter
 import android.widget.TextView
@@ -65,6 +68,13 @@ import com.amap.api.services.help.Tip
  *     禁用 AMap.clear(boolean)(会连 marker/预览折线一起清掉);
  *   - CameraUpdateFactory.newLatLngBounds(LatLngBounds, int padding);
  *   - LatLngBounds.builder() 静态工厂(2.0.1 起) + Builder.include(LatLng)/build()。
+ *
+ * v0.8 路线卡片改横滑带(T5-C): cardBox 内放 HorizontalScrollView(MATCH_PARENT×
+ * wrap, 滚动条隐藏), 内含横排卡片容器; 卡宽=屏宽×0.8(相邻卡露边提示可滑)。
+ * 双向联动: 横滑静止按 scrollX/cardStep 四舍五入吸附选中; 点卡/横滑共用
+ * selectRoute 统一入口(写 selectedRouteIndex + seq++ + 描边切换 + 折线逐引用
+ * remove 重建, 禁 aMap.clear)。路线集变化才重建卡片, 仅切换选中只换描边(保滚动位置)。
+ * [开始导航]/[停止导航] 按钮行原样保留在卡片下方。
  */
 class NaviActivity : Activity() {
 
@@ -74,8 +84,37 @@ class NaviActivity : Activity() {
     private lateinit var stopBtn: Button
     private lateinit var listView: ListView
     private lateinit var mapView: MapView
-    private lateinit var cardBox: android.widget.LinearLayout   // 策略卡片竖排容器
+    private lateinit var cardBox: android.widget.LinearLayout   // 卡片区竖排容器
+    private lateinit var routeStrip: HorizontalScrollView       // v0.8 横滑卡片带
     private var aMap: AMap? = null
+
+    // ---------------- v0.8 横滑卡片状态(T5-C) ----------------
+
+    /** 卡片视图引用(restyle 逐卡换描边用) */
+    private val cardViews = mutableListOf<LinearLayout>()
+
+    /** 吸附步长 = 卡宽 + 边距(px); 0=未初始化 */
+    private var cardStepPx = 0
+
+    /** 当前卡片数(横滑吸附越界钳位用) */
+    private var cardCount = 0
+
+    /** 上次构建卡片的路线集引用(引用不变=仅切换选中, 只换描边不重建, 保滚动位置) */
+    private var renderedCardsRef: List<NaviController.RouteOption>? = null
+
+    /**
+     * 横滑吸附: OnScrollChangeListener(API 23+, minSdk 28 恒可用)只给位移不给
+     * 滚动状态, "滚动静止"用 120ms 事件去抖判定 —— 每次滚动事件都把结算任务
+     * 推迟 120ms, 事件停 120ms 视为静止, 按 scrollX/cardStep 四舍五入取卡号,
+     * 与选中不符则走 selectRoute 统一入口(点卡后的 smoothScrollTo 停稳时
+     * 算出的就是目标卡号, 与已选中相等, 不构成反馈环)。
+     */
+    private val scrollSettle = Runnable {
+        if (cardStepPx <= 0 || cardCount == 0) return@Runnable
+        val idx = Math.round(routeStrip.scrollX / cardStepPx.toDouble())
+            .toInt().coerceIn(0, cardCount - 1)
+        if (idx != NaviController.selectedRouteIndex) selectRoute(idx)
+    }
 
     // 列表数据: 提词候选与关键字 POI 共用一个 ListView, 用 mode 区分点击行为
     private var tips: List<Tip> = emptyList()
@@ -209,11 +248,24 @@ class NaviActivity : Activity() {
             setPadding(p, p, p, p)
         }
 
-        // 策略卡片竖排容器(预览态可见, 导航中/无预览时 GONE) —— 逻辑原样, 只挪进浮层
+        // 卡片区容器(预览态可见, 导航中/无预览时 GONE)。v0.8 内放横滑卡片带:
+        // HorizontalScrollView(MATCH_PARENT×wrap, 滚动条隐藏), 卡片由
+        // buildRouteCards 按路线集重建(见 renderCards)
         cardBox = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             visibility = View.GONE
         }
+        routeStrip = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false   // 滚动条隐藏(工单 T5-C)
+            setOnScrollChangeListener { _, _, _, _, _ ->
+                // 滚动事件去抖 120ms 判"静止"再吸附选中(机制见 scrollSettle 注释)
+                uiHandler.removeCallbacks(scrollSettle)
+                uiHandler.postDelayed(scrollSettle, SCROLL_SETTLE_MS)
+            }
+        }
+        cardBox.addView(routeStrip, android.widget.LinearLayout.LayoutParams(
+            android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT))
         bottomOverlay.addView(cardBox, android.widget.LinearLayout.LayoutParams(
             android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
             android.widget.LinearLayout.LayoutParams.WRAP_CONTENT))
@@ -481,6 +533,8 @@ class NaviActivity : Activity() {
         clearPreviewLines()
         renderedRef = null
         cardBox.removeAllViews()
+        cardViews.clear()
+        renderedCardsRef = null
         cardBox.visibility = View.GONE
         startBtn.isEnabled = false
         // 确认导航 SDK 初始化后发起算路(串行两策略, 成功后发布 routeOptions)
@@ -508,6 +562,7 @@ class NaviActivity : Activity() {
             cardBox.visibility = View.GONE
             clearPreviewLines()
             renderedRef = null
+            renderedCardsRef = null
             startBtn.isEnabled = false
             return
         }
@@ -516,6 +571,7 @@ class NaviActivity : Activity() {
             cardBox.visibility = View.GONE
             clearPreviewLines()
             renderedRef = null
+            renderedCardsRef = null
             if (seqChanged) {
                 NaviController.previewError?.let {
                     Toast.makeText(this, it, Toast.LENGTH_SHORT).show()
@@ -527,46 +583,125 @@ class NaviActivity : Activity() {
         renderPreviewLines(opts)
     }
 
-    /** 重建策略卡片: 每策略一张, 选中态变色; 点卡片 = 切选中 + seq++(触发 T4 全量重发) */
+    /**
+     * 同步卡片带(v0.8 横滑): 路线集引用变化(新预览)→ 重建 buildRouteCards;
+     * 仅选中切换(selectRoute 本地重画路径)→ 逐卡换描边, 保滚动位置不闪跳。
+     */
     private fun renderCards(opts: List<NaviController.RouteOption>) {
         cardBox.visibility = View.VISIBLE
-        cardBox.removeAllViews()
-        val sel = NaviController.selectedRouteIndex
-        val density = resources.displayMetrics.density
-        opts.forEachIndexed { i, o ->
-            val isSel = i == sel
-            val tv = TextView(this).apply {
-                text = formatCard(o)
-                setTextColor(if (isSel) COLOR_SEL_FG else COLOR_NORM_FG)
-                background = GradientDrawable().apply {
-                    cornerRadius = 8 * density
-                    setColor(if (isSel) COLOR_SEL_BG else COLOR_NORM_BG)
-                }
-                setPadding(
-                    (12 * density).toInt(), (8 * density).toInt(),
-                    (12 * density).toInt(), (8 * density).toInt()
-                )
-                setOnClickListener {
-                    NaviController.selectedRouteIndex = i
-                    NaviController.routePreviewSeq++   // 页面/T4 都靠 seq 感知: 全量重发
-                    seenPreviewSeq = NaviController.routePreviewSeq
-                    syncPreviewUi(false)               // 本地立即重画(轮询兜底)
-                }
-            }
-            val lp = android.widget.LinearLayout.LayoutParams(
-                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-            lp.topMargin = (4 * density).toInt()
-            cardBox.addView(tv, lp)
+        if (renderedCardsRef !== opts) {
+            buildRouteCards(opts)
+        } else {
+            applyCardStyle(NaviController.selectedRouteIndex)
         }
     }
 
-    /** 卡片文本: "推荐  25min  12.3km"; SDK 失败(-1)的字段显示 "?" */
-    private fun formatCard(o: NaviController.RouteOption): String {
+    /**
+     * 重建横滑卡片带: 每条 RouteOption 一张白底圆角卡(GradientDrawable 12dp),
+     * 两行: "[标签]"(推荐/备选A/重算) + "25min · 12.3km"; 推荐第一张(NaviController
+     * 发布顺序保证)。卡宽 = 屏宽×0.8(相邻卡露边提示可滑), 相邻卡间 8dp 边距
+     * → cardStep = 卡宽+边距 是横滑吸附与点卡定位的统一步长。
+     */
+    private fun buildRouteCards(opts: List<NaviController.RouteOption>) {
+        renderedCardsRef = opts
+        val density = resources.displayMetrics.density
+        val screenW = resources.displayMetrics.widthPixels
+        val cardWpx = (screenW * 0.8f).toInt()
+        val gapPx = (8 * density).toInt()
+        cardStepPx = cardWpx + gapPx
+        cardCount = opts.size
+        cardViews.clear()
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+        }
+        opts.forEachIndexed { i, o ->
+            val card = makeRouteCard(o, i, density)
+            cardViews.add(card)
+            row.addView(card, LinearLayout.LayoutParams(
+                cardWpx, LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply {
+                rightMargin = gapPx   // 卡间边距, 步长数学的前提(scrollX = idx*cardStep)
+            })
+        }
+        routeStrip.removeAllViews()
+        routeStrip.addView(row)
+        applyCardStyle(NaviController.selectedRouteIndex)
+        // 重建后把选中卡滚到可视位(瞬移不动画)。必须 post 到布局之后: 子视图未
+        // 测量时 scrollX 会被钳到 0。停稳去抖回调算出的卡号与选中相等,
+        // 不构成"吸附→选中→重建→吸附"反馈环
+        routeStrip.post {
+            routeStrip.scrollTo(NaviController.selectedRouteIndex * cardStepPx, 0)
+        }
+    }
+
+    /** 单张路线卡片: 白底圆角, 两行文本; 点卡 = selectRoute 统一入口 + 平滑滚到该卡 */
+    private fun makeRouteCard(
+        o: NaviController.RouteOption,
+        i: Int,
+        density: Float
+    ): LinearLayout {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(
+                (12 * density).toInt(), (8 * density).toInt(),
+                (12 * density).toInt(), (8 * density).toInt()
+            )
+        }
+        val tvLabel = TextView(this).apply {
+            text = "[${o.label}]"
+            setTextColor(COLOR_CARD_FG)
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        val tvMeta = TextView(this).apply {
+            text = formatCardMeta(o)
+            setTextColor(COLOR_CARD_FG)
+        }
+        card.addView(tvLabel)
+        card.addView(tvMeta)
+        card.setOnClickListener {
+            selectRoute(i)
+            // 点卡后平滑滚到该卡; 滚动停稳的去抖吸附算出同一卡号, 与已选中相等(无环)
+            routeStrip.smoothScrollTo(i * cardStepPx, 0)
+        }
+        return card
+    }
+
+    /** 逐卡换描边: 选中 = 白底 + 2dp 青色描边; 未选 = 灰底(不重建视图, 保滚动位置) */
+    private fun applyCardStyle(sel: Int) {
+        val density = resources.displayMetrics.density
+        cardViews.forEachIndexed { i, card ->
+            card.background = GradientDrawable().apply {
+                cornerRadius = 12 * density
+                if (i == sel) {
+                    setColor(COLOR_CARD_SEL_BG)
+                    setStroke((2 * density).toInt(), COLOR_CARD_STROKE)
+                } else {
+                    setColor(COLOR_CARD_NORM_BG)
+                }
+            }
+        }
+    }
+
+    /**
+     * 选路统一入口(点卡/横滑吸附共用): selectedRouteIndex 写入 + seq++
+     * (页面/T4/固件全量重发都靠 seq 感知)+ 本地立即描边切换与折线重画
+     * (逐引用 remove 重建, 禁 aMap.clear; 500ms 轮询兜底)。
+     */
+    private fun selectRoute(idx: Int) {
+        val opts = NaviController.routeOptions
+        if (idx < 0 || idx >= opts.size) return
+        if (idx == NaviController.selectedRouteIndex) return   // 同卡重复选中不空转 seq
+        NaviController.selectedRouteIndex = idx
+        NaviController.routePreviewSeq++
+        seenPreviewSeq = NaviController.routePreviewSeq
+        syncPreviewUi(false)
+    }
+
+    /** 卡片第二行: "25min · 12.3km"; SDK 失败(-1)的字段显示 "?" */
+    private fun formatCardMeta(o: NaviController.RouteOption): String {
         val t = if (o.timeSec >= 0) "${o.timeSec / 60}min" else "min?"
         val d = if (o.lengthM >= 0) "%.1fkm".format(o.lengthM / 1000.0) else "km?"
-        return "${o.label}  $t  $d"
+        return "$t · $d"
     }
 
     /**
@@ -666,13 +801,14 @@ class NaviActivity : Activity() {
         private const val MODE_TIPS = 0        // ListView 当前显示提词候选
         private const val MODE_POI = 1         // ListView 当前显示关键字 POI 结果
         private const val POLL_MS = 500L       // 预览态轮询周期(routePreviewSeq/导航态)
+        private const val SCROLL_SETTLE_MS = 120L   // 横滑"静止"去抖窗(事件停 120ms 结算吸附)
 
         // 预览配色(ARGB; toInt() 不能进 const val, 用普通 val)
         private val COLOR_LINE_BLUE = 0xFF0091FF.toInt()   // 选中路线(高德蓝)
         private val COLOR_LINE_GRAY = 0xFF9E9E9E.toInt()   // 未选路线
-        private val COLOR_SEL_BG = 0xFF1E6FFF.toInt()      // 卡片选中背景
-        private val COLOR_NORM_BG = 0xFFEFEFEF.toInt()     // 卡片未选背景
-        private val COLOR_SEL_FG = 0xFFFFFFFF.toInt()      // 卡片选中文字
-        private val COLOR_NORM_FG = 0xFF222222.toInt()     // 卡片未选文字
+        private val COLOR_CARD_SEL_BG = 0xFFFFFFFF.toInt()   // 卡片选中: 白底
+        private val COLOR_CARD_NORM_BG = 0xFFEFEFEF.toInt()  // 卡片未选: 灰底
+        private val COLOR_CARD_STROKE = 0xFF00BCD4.toInt()   // 卡片选中描边: 青色(2dp)
+        private val COLOR_CARD_FG = 0xFF222222.toInt()       // 卡片文字(两态同色, 靠底色/描边区分)
     }
 }
