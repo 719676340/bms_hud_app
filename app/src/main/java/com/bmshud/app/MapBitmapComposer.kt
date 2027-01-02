@@ -26,10 +26,11 @@ import kotlin.math.tan
  * MapBitmapComposer —— v0.10 底图缩略图合成器(T9, 协议 v3 16 色索引升级)。
  *
  * 降级链升级为【三级混合】(任一级失败静默降级并 Log.i 记原因与耗时):
- *   ① 高德静态地图 API(Web 服务 Key, 主) —— 128×128 下载 → 2× 盒式均值 → 64×64 RGB
- *      → 最近色量化为 16 色索引 + 道路占比安全网 → 量化后强制 stamping 路线/位置点;
- *   ② webrd 瓦片(备) —— 以当前位置为中心拼合 256×256 裁剪窗(至多 2×2 片) → 4× 盒式
- *      均值 → 64×64 RGB → 同一套量化+叠加;
+ *   ① 高德静态地图 API(Web 服务 Key, 主) —— zoom=z+1 下载 128×128 → 解码 →
+ *      2× 盒式均值 → 64×64 RGB → 最近色量化为 16 色索引 + 道路占比安全网
+ *      → 量化后强制 stamping 路线/位置点;
+ *   ② webrd 瓦片(备) —— 以当前位置为中心 64×64 裁剪窗(至多 2×2 片, 1:1 采样,
+ *      无降采样) → 同一套量化+叠加;
  *   ③ 纯折线(兜底, 不变) —— 直接调既有 [MinimapEncoder.encode](不改其公开函数),
  *      走 1-bit #G/#g 通道(协议 v2 原样)。
  *
@@ -38,26 +39,29 @@ import kotlin.math.tan
  * 单飞(inFlight): 上一张未完成时跳过本轮。总耗时上限 4s: 每个请求的
  * connect/read 超时 = min(2s, 距总 deadline 剩余), 预算耗尽立即放弃并降级。
  *
- * 缩放与瓦片数学(v0.10 彩色管线, 1304px 大窗 + 盒式降采样):
+ * 缩放与瓦片数学(T9 返修: 视野回正 ~1km, 恢复 v0.9.1 的 1:1 采样几何):
  *   瓦片级: z = clamp(round(log2(156543.03392·cos(lat)/(TARGET_M/64))), 12, 15)
- *     (基础 zoom 推导沿 v0.9.1 公式原样), 以 cur 为中心拼合 256×256 裁剪窗(至多
- *     2×2 片), 4× 盒式均值回 64×64 → 输出米/像素 = 4·(E·cos/2^z);
- *   静态图级: zoom = z − 1、size 128×128, 解码后 2× 盒式均值回 64×64 →
- *     输出米/像素 = 2·(E·cos/2^(z−1)) = 4·(E·cos/2^z) —— 与瓦片级严格一致
- *     (两级输出窗同视野, 路线投影同一比例, 与路网严格对齐);
- *   ── 演算两组(评审复核用, 深圳 lat=22.5°, baseZoom=13) ──
- *     瓦片级: z13 源 17.654 m/px, 256px 窗覆盖 4519.4m, 4× 均值 → 70.616 m/px,
- *       64px 输出覆盖 4519.4m;
- *     静态图级: z12 源 35.308 m/px, 128px 窗覆盖 4519.4m, 2× 均值 → 70.616 m/px
- *       —— 两级窗与比例逐项相等 ✓(视野由 v0.9.1 的 1km 放宽为 4×TARGET_M ≈ 4.5km,
- *       扁平彩色地图以色块辨区域, 宽视野信息量更优; 降采样把 3~6px 制图路压为
- *       1~1.5px, 由调色板"道路白灰/底·纸白"匹配保留路网形状)。
- *   整数 zoom 量化导致实际视野在 4×TARGET_M 附近小幅浮动, 属固有误差;
+ *     (基础 zoom 推导沿 v0.9.1 公式原样), 以 cur 为中心从瓦片拼图上直接抠
+ *     64×64(至多 2×2 片, 1:1 采样, 无降采样), 输出米/像素 = E·cos/2^z;
+ *   静态图级: zoom = z + 1、size 128×128 —— 要把同样 TARGET_M 装进 128px, m/px
+ *     需减半(= E·cos/2^(z+1)), 128px 源窗覆盖 ≈ 瓦片级 z 的 64px 覆盖; 解码后
+ *     2× 盒式均值回 64×64, 输出米/像素 = 2·(E·cos/2^(z+1)) = E·cos/2^z ——
+ *     与瓦片级严格一致(两级输出窗同视野, 路线投影同一比例, 来源切换无缩放跳变);
+ *   ── 演算两组(评审复核用) ──
+ *   深圳 lat=22.5°: cos=0.9238795 → 156543.03392×0.9238795 = 144626.9
+ *     ÷15.625 = 9256.1 → log2 = 13.18 → round = 13
+ *     瓦片级: z13 源 17.654 m/px, 64px 覆盖 1129.9m ≈ 1.1km;
+ *     静态图级: z14 源 8.827 m/px, 128px 窗覆盖 1129.9m, 2× 均值 → 17.654 m/px
+ *     —— 两级窗与比例逐项相等 ✓(高德瓦片 z13~14 主干道路 3~6px 制图线 1:1
+ *     逐像素取样保留路网形状, 经量化由"道路白灰/底·纸白"调色板匹配呈现)。
+ *   北纬30° lat=30°: cos=0.866025 → 135567.7 ÷15.625 = 8676.3 → log2 = 13.08 → 13
+ *     (瓦片级 z13 源 16.548 m/px, 64px 覆盖 1059.1m; 静态图级 z14 2× 同值)。
+ *   (整数 zoom 量化导致实际视野在 TARGET_M 附近小幅浮动, 属固有误差);
  *   世界像素(slippy): px=(lon+180)/360·256·2^z; py=(1−ln(tan(φ)+sec(φ))/π)/2·256·2^z;
  *   高层级个别瓦片缺失: 瓦片画布先铺底·纸白(调色板 0), 逐片失败已记日志并跳过,
  *     剩余片拼图仍有效(全部缺失才降级);
  *   路线投影: cur 锚定 + 该级实际米/像素的同一仿射(与路网严格对齐);
- *   [TARGET_M] 保持在常量区可调(改 1000 → 其它基准, zoom 推导随动, 输出视野=4×该值)。
+ *   [TARGET_M] 保持在常量区可调(改 1000 → 其它视野, 其余推导全部随动)。
  *
  * 16 色量化(docs/PROTOCOL_V3.md §V3-2, 逐像素最近色匹配, 无重量化算法):
  *   匹配色板 = 固化调色板 v1 全 16 色【剔除语义色 5/7/6/13/14】(防品红/白/黑/亮黄/
@@ -87,27 +91,25 @@ object MapBitmapComposer {
 
     private const val TAG = "MapComposer"
 
-    // ---- 视野与缩放(v0.10: 瓦片 256px 窗 4× / 静态图 128px 窗 2×, 演算见类头) ----
-    /** 缩放推导基准视野(zoom 取"64px 1:1 覆盖此视野"的层级; v0.10 输出视野 = 4×此值) */
+    // ---- 视野与缩放(T9 返修: 恢复 v0.9.1 的 1:1 采样 + TARGET_M 视野, 演算见类头) ----
+    /** 目标视野米数(输出 64px 覆盖此视野; 推导与深圳/北纬30°演算见类头) */
     private const val TARGET_M = 1000.0
-    /** 输出位图边长 = HudProtocol.MAP_W(64) */
+    /** 输出位图边长 = HudProtocol.MAP_W(64); 1:1 采样下瓦片级源窗 = 输出窗 */
     private const val OUT_PX = 64
-    /** 静态图 128px → 64px 的 2× 盒式降采样因子(zoom=z−1 时输出与瓦片级 4× 一致) */
+    /** 静态图 128px → 64px 的 2× 盒式降采样因子(zoom=z+1 时输出与瓦片级 1:1 一致) */
     private const val S_STATIC = 2
-    /** 瓦片 256px 源窗 → 64px 的 4× 盒式降采样因子(v0.10 瓦片级) */
-    private const val S_TILE = 4
-    /** 基准源米/像素 = TARGET_M/OUT_PX = 1000/64 = 15.625(仅 zoom 推导用;
+    /** 基准源米/像素 = TARGET_M/OUT_PX = 1000/64 = 15.625(1:1 采样, 源窗=输出窗;
      *  整数 zoom 取整导致实际值小幅浮动, 演算见类头) */
     private const val M_PER_PX_SRC = TARGET_M / OUT_PX
     /** 赤道处 z=0 每像素米数(256px 瓦片, slippy 标准常数) */
     private const val EARTH_M_PER_PX_Z0 = 156543.03392
-    /** 基准视野落在中层级(深圳/北纬30° 演算均 z=13; 钳 12..15 留纬度/取整裕量,
-     *  webrd style=7 支持到 17; 静态图级再取 z−1, 下界 11 仍在高德静态图支持域) */
+    /** 1000m 视野落在中层级(深圳/北纬30° 演算均 z=13; 钳 12..15 留纬度/取整裕量,
+     *  webrd style=7 支持到 17; 静态图级再取 z+1, 上界 16 仍在高德静态图支持域) */
     private const val Z_MIN = 12
     private const val Z_MAX = 15
     /** 纬差 1° 近似米数(仿射投影用, 与高德骑行场景精度匹配) */
     private const val M_PER_DEG_LAT = 111320.0
-    /** 单片瓦片边长 256(v0.10 瓦片级裁剪窗边长与此一致, 至多 2×2 片) */
+    /** 单片瓦片边长 256 */
     private const val TILE_PX = 256
 
     // ---- 超时与预算 ----
@@ -259,9 +261,9 @@ object MapBitmapComposer {
     /**
      * 静态图级(v0.10 彩色)。paths 让 API 直接画路线(weight=5/深蓝/不透明, 抽稀控
      * URL ≤8KB); 响应成功为 PNG(128×128), 失败为 JSON(status!="1")。zoom = 基础
-     * z − 1(128px 源窗覆盖 ≈ 瓦片级 256px 窗, 演算见类头), 解码后 2× 盒式均值回
-     * 64×64 RGB → 最近色量化(含安全网) → 强制 stamping 路线/位置点 → 2048B 打包。
-     * 成功返回 (彩色结果, "staticmap"), 失败返回 null(已记日志)。
+     * z + 1(T9 返修: 128px 源窗覆盖 ≈ 瓦片级 64px 窗, 演算见类头), 解码后 2× 盒式
+     * 均值回 64×64 RGB → 最近色量化(含安全网) → 强制 stamping 路线/位置点 →
+     * 2048B 打包。成功返回 (彩色结果, "staticmap"), 失败返回 null(已记日志)。
      */
     private fun tryStaticMap(
         route: List<Pair<Double, Double>>,
@@ -271,10 +273,11 @@ object MapBitmapComposer {
     ): Pair<MapComposeResult, String>? {
         val t0 = System.currentTimeMillis()
         try {
-            // v0.10 彩色管线: zoom = 基础 z − 1 —— 静态图 128px 源窗经 2× 盒式均值后,
-            // 输出米/像素 = 2·(E·cos/2^(z−1)) = 4·(E·cos/2^z), 与瓦片级 256px 窗 4×
-            // 严格一致(两级同视野同比例, 路线投影共用)
-            val zStatic = baseZoom(cur.first) - 1
+            // T9 返修: zoom = 基础 z + 1 —— 要把 TARGET_M 装进 128px, m/px 需减半
+            // (= E·cos/2^(z+1)), 128px 源窗覆盖 ≈ 瓦片级 z 的 64px 覆盖; 2× 盒式
+            // 降采样回 64px 后输出米/像素 = 2·(E·cos/2^(z+1)) = E·cos/2^z,
+            // 与瓦片级 1:1 严格一致(两级同视野同比例, 路线投影共用)
+            val zStatic = baseZoom(cur.first) + 1
             val url = buildStaticUrl(cur, route, zStatic, webKey)
             if (url == null) {
                 logFail("静态图", "路线抽稀后 URL 仍超 8KB", t0)
@@ -310,7 +313,7 @@ object MapBitmapComposer {
             val idx = quantizeToIndices(boxAverage2x(px128, STATIC_PX))
                 ?: run { logFail("静态图", "量化安全网失效(白系占比越界)", t0); return null }
             // 静态图 2× 均值后实际米/输出像素 = S_STATIC · (E·cos/2^zStatic)
-            // = 4·(E·cos/2^z), 与瓦片级完全一致(zStatic = z−1), 路线投影同比例
+            // = E·cos/2^z, 与瓦片级完全一致(zStatic = z+1), 路线投影同比例
             val mPerPxOut = S_STATIC * EARTH_M_PER_PX_Z0 *
                 cos(Math.toRadians(cur.first)) / 2.0.pow(zStatic)
             Log.i(TAG, "[底图] 静态图 成功: ${bmp.width}x${bmp.height} " +
@@ -371,11 +374,11 @@ object MapBitmapComposer {
     // ==================== ② webrd 瓦片(备, 彩色) ====================
 
     /**
-     * 瓦片级(v0.10 彩色)。以当前位置世界像素为中心直接拼合 256×256 裁剪窗
-     * (至多 2×2 片), 逐片下载(connect/read = min(2s, 剩余总预算), 预算耗尽中断
-     * 剩余片)拼合后 4× 盒式均值回 64×64 → 同一套量化+叠加。画布先铺底·纸白
-     * (调色板 0): 个别瓦片缺失时缺区呈纸白而非透明黑, 量化仍得自然色块。
-     * 成功返回 (彩色结果, "tile"), 失败返回 null。
+     * 瓦片级(v0.10 彩色, T9 返修恢复 1:1)。以当前位置世界像素为中心直接抠
+     * 64×64 裁剪窗(1:1 采样, 无降采样, 至多 2×2 片), 逐片下载(connect/read =
+     * min(2s, 剩余总预算), 预算耗尽中断剩余片)拼合后直接逐像素走量化+叠加。
+     * 画布先铺底·纸白(调色板 0): 个别瓦片缺失时缺区呈纸白而非透明黑,
+     * 量化仍得自然色块。成功返回 (彩色结果, "tile"), 失败返回 null。
      */
     private fun tryTiles(
         route: List<Pair<Double, Double>>,
@@ -388,15 +391,16 @@ object MapBitmapComposer {
             val z = baseZoom(lat)   // 钳 12..15(基础 zoom 推导沿 v0.9.1 公式, 演算见 baseZoom)
             val cpx = lonToPx(cur.second, z)
             val cpy = latToPy(lat, z)
-            // 裁剪窗 = 256×256(v0.10: 大窗 + 4× 降采样, 至多 2×2 片, 演算见类头)
-            val left = cpx.roundToInt() - TILE_PX / 2
-            val top = cpy.roundToInt() - TILE_PX / 2
+            // 裁剪窗 = 输出窗 64×64(T9 返修: 1:1, 无降采样): 高德瓦片 z13~14 主干路
+            // 是 3~6px 制图线宽, 1:1 逐像素取样保留路网形状(量化由调色板呈现)
+            val left = cpx.roundToInt() - OUT_PX / 2
+            val top = cpy.roundToInt() - OUT_PX / 2
             // 裁剪窗覆盖的瓦片范围: floorDiv 保证负索引也正确(实际中国境内恒正)
             val tx0 = Math.floorDiv(left, TILE_PX)
-            val tx1 = Math.floorDiv(left + TILE_PX - 1, TILE_PX)
+            val tx1 = Math.floorDiv(left + OUT_PX - 1, TILE_PX)
             val ty0 = Math.floorDiv(top, TILE_PX)
-            val ty1 = Math.floorDiv(top + TILE_PX - 1, TILE_PX)
-            val agg = Bitmap.createBitmap(TILE_PX, TILE_PX, Bitmap.Config.ARGB_8888)
+            val ty1 = Math.floorDiv(top + OUT_PX - 1, TILE_PX)
+            val agg = Bitmap.createBitmap(OUT_PX, OUT_PX, Bitmap.Config.ARGB_8888)
             // 缺片兜底: 未覆盖区铺"底·纸白"(量化后即纸白色块, 与扁平地图风格一致)
             agg.eraseColor(0xFFF0F0EA.toInt())
             val canvas = Canvas(agg)
@@ -430,13 +434,13 @@ object MapBitmapComposer {
                 logFail("瓦片", "无一瓦片可用", t0)
                 return null
             }
-            // 4× 盒式均值(256→64) → 与静态图级同一套量化+叠加
-            val px256 = IntArray(TILE_PX * TILE_PX)
-            agg.getPixels(px256, 0, TILE_PX, 0, 0, TILE_PX, TILE_PX)
-            val idx = quantizeToIndices(boxAverage4x(px256, TILE_PX))
+            // 1:1: 拼合图即 64×64 输出窗, 直接逐像素量化(与静态图级同一套量化+叠加)
+            val px = IntArray(OUT_PX * OUT_PX)
+            agg.getPixels(px, 0, OUT_PX, 0, 0, OUT_PX, OUT_PX)
+            val idx = quantizeToIndices(px)
                 ?: run { logFail("瓦片", "量化安全网失效(白系占比越界)", t0); return null }
-            // 瓦片级 4× 均值实际米/输出像素 = S_TILE · (E·cos/2^z)
-            val mPerPxOut = S_TILE * EARTH_M_PER_PX_Z0 * cos(Math.toRadians(lat)) / 2.0.pow(z)
+            // 瓦片级 1:1 实际米/输出像素 = E·cos/2^z
+            val mPerPxOut = EARTH_M_PER_PX_Z0 * cos(Math.toRadians(lat)) / 2.0.pow(z)
             Log.i(TAG, "[底图] 瓦片 成功: $ok 片 z=$z 耗时=${System.currentTimeMillis() - t0}ms")
             return Pair(MapComposeResult(finishColor(idx, route, cur, mPerPxOut), null), "tile")
         } catch (e: Exception) {
@@ -448,8 +452,9 @@ object MapBitmapComposer {
     /**
      * 基础 zoom 公式(沿 v0.9.1): z = clamp(round(log2(156543.03392·cos(lat)/(TARGET_M/64))), 12, 15)。
      * 演算: 深圳 lat=22.5° → 144626.9/15.625 = 9256.1 → log2=13.18 → 13
-     *       (z13 源 17.654 m/px, 256px 窗覆盖 4519.4m, 4× 均值 → 70.616 m/px);
-     *       北纬30° lat=30° → 135567.7/15.625 = 8676.3 → log2=13.08 → 13。
+     *       (z13 源 17.654 m/px, 64px 覆盖 1129.9m ≈ 1.1km);
+     *       北纬30° lat=30° → 135567.7/15.625 = 8676.3 → log2=13.08 → 13
+     *       (64px 覆盖 1059.1m)。
      */
     private fun baseZoom(latDeg: Double): Int =
         log2(EARTH_M_PER_PX_Z0 * cos(Math.toRadians(latDeg)) / M_PER_PX_SRC)
@@ -539,7 +544,7 @@ object MapBitmapComposer {
 
     /**
      * 128×128 像素数组 2× 盒式降采样(2×2 取均值) → 64×64 像素数组。
-     * 用于静态图级(zoom=z−1, 128px 源窗): 3~6px 道路制图线保留为 1.5~3px。
+     * 用于静态图级(zoom=z+1, 128px 源窗): 3~6px 道路制图线保留为 1.5~3px。
      */
     private fun boxAverage2x(src: IntArray, w: Int): IntArray {
         val half = w / 2
@@ -562,35 +567,6 @@ object MapBitmapComposer {
                 val b = ((c00 and 0xFF) + (c01 and 0xFF) +
                     (c10 and 0xFF) + (c11 and 0xFF)) / 4
                 out[oy * half + ox] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
-            }
-        }
-        return out
-    }
-
-    /**
-     * 256×256 像素数组 4× 盒式降采样(4×4 取均值) → 64×64 像素数组。
-     * 用于瓦片级(256px 源窗, v0.10): 与静态图级 2× 同视野同比例(演算见类头)。
-     */
-    private fun boxAverage4x(src: IntArray, w: Int): IntArray {
-        val quarter = w / 4
-        val out = IntArray(quarter * quarter)
-        for (oy in 0 until quarter) {
-            for (ox in 0 until quarter) {
-                // 逐通道 16 像素均值后重新打包 ARGB(alpha 恒取 0xFF, 底图不透明)
-                var r = 0
-                var g = 0
-                var b = 0
-                for (dy in 0 until 4) {
-                    val row = (oy * 4 + dy) * w
-                    for (dx in 0 until 4) {
-                        val c = src[row + ox * 4 + dx]
-                        r += (c shr 16) and 0xFF
-                        g += (c shr 8) and 0xFF
-                        b += c and 0xFF
-                    }
-                }
-                out[oy * quarter + ox] =
-                    (0xFF shl 24) or ((r / 16) shl 16) or ((g / 16) shl 8) or (b / 16)
             }
         }
         return out
