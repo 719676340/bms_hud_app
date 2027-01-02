@@ -118,6 +118,32 @@ object HudProtocol {
      *     不溢出;BLE ATT_MTU 下限即 23,该分支实际不可达)。
      */
     fun mapChunkSize(mtu: Int): Int = minOf(27, (mtu - 7) / 2).coerceAtLeast(8)
+
+    // ==================== v3 彩色位图指令(docs/PROTOCOL_V3.md §V3-1/V3-2) ====================
+    // 纯追加, 上方 v1/v2 函数与常量零改动。key 大小写敏感: #C 大写、#c 小写
+    // (与 #G/#g 的成对约定一致); hex 小写(固件兼容大小写)。
+    // 发送端仍由 NusBleClient.sendLine 统一追加 '\n', 这里只拼"不带换行符"的行。
+
+    /** 彩色位图总字节数: 64×64 ÷ 2(4bit/像素) = 2048, 即 4096 个 hex 字符 */
+    const val COLOR_MAP_BYTES = 2048
+
+    /** 调色板版本(契约 V3-2 两端固化 pal=1; 改任何表项 → 两端同批升版) */
+    const val PALETTE_VER = 1
+
+    /**
+     * #C,<w>,<h>,<pal>:彩色位图头,宣告 w×h 4bit 索引位图与调色板版本。
+     * 本版固件只接受 w==64 && h==64 && pal==1,其余整行忽略(V3-1 与 v2 同款防御)。
+     */
+    fun toColorHeaderLine(w: Int, h: Int, pal: Int) = "#C,$w,$h,$pal"
+
+    /**
+     * #c,<hex>:彩色数据行,4bit/像素索引 hex 编码(小写),按 #C 之后顺序流式拼接。
+     * 半字节序(V3-1 写死):每字节高半字节 = 行内较左像素,低半字节 = 右侧像素;
+     * 行序上→下。像素索引 → 颜色查固件端固化调色板(V3-2),线上只传索引。
+     * 行长断言:片 ≤27B → 行 = "#c,"(3B) + 54 hex = 57B,恰满足固件单行 ≤57B 铁律;
+     * 分片大小复用 [mapChunkSize](#c 与 #g 前缀同 3B、57B 上限与空中载荷公式完全一致)。
+     */
+    fun toColorChunkLine(chunk: ByteArray) = "#c," + chunk.joinToString("") { "%02x".format(it) }
 }
 
 /** 两路导航数据源(自建导航 SDK / 通知监听)的统一轻量载体(顶层类, 避免

@@ -23,58 +23,65 @@ import kotlin.math.roundToInt
 import kotlin.math.tan
 
 /**
- * MapBitmapComposer —— v0.8 底图缩略图合成器(T5-B)。
+ * MapBitmapComposer —— v0.10 底图缩略图合成器(T9, 协议 v3 16 色索引升级)。
  *
- * 降级链(顺序按工单定稿, 任一级失败静默降级并 Log.i 记原因与耗时):
- *   ① 高德静态地图 API(Web 服务 Key, 主) —— API 直接画路线, 128px 下载后 2× 盒式降采样;
- *   ② webrd 瓦片(备) —— 以当前位置为中心 64×64 裁剪窗(至多 2×2 片), 1:1 采样;
- *   ③ 纯折线(兜底) —— 直接调既有 [MinimapEncoder.encode](不改其公开函数)。
+ * 降级链升级为【三级混合】(任一级失败静默降级并 Log.i 记原因与耗时):
+ *   ① 高德静态地图 API(Web 服务 Key, 主) —— zoom=z+1 下载 128×128 → 解码 →
+ *      2× 盒式均值 → 64×64 RGB → 最近色量化为 16 色索引 + 道路占比安全网
+ *      → 量化后强制 stamping 路线/位置点;
+ *   ② webrd 瓦片(备) —— 以当前位置为中心 64×64 裁剪窗(至多 2×2 片, 1:1 采样,
+ *      无降采样) → 同一套量化+叠加;
+ *   ③ 纯折线(兜底, 不变) —— 直接调既有 [MinimapEncoder.encode](不改其公开函数),
+ *      走 1-bit #G/#g 通道(协议 v2 原样)。
  *
  * 线程契约: [composeAsync] 在调用线程(主线程/tick)立即返回; 网络与解码全部在
  * 单线程后台池执行; 结果经 main handler 回调 —— 永不阻塞导航数据路径(#v/#n/#d/#p)。
  * 单飞(inFlight): 上一张未完成时跳过本轮。总耗时上限 4s: 每个请求的
  * connect/read 超时 = min(2s, 距总 deadline 剩余), 预算耗尽立即放弃并降级。
  *
- * 缩放与瓦片数学(按【二次返工】改 1:1 采样 + 1000m 视野):
- *   依据: 2km 视野(源 8.8m/px)下 4×4 降采样把 1~3px 宽的道路压没 —— 降采样本身
- *   就是可读性杀手。高德瓦片 z13~14 时主干道路按制图线宽画 3~6px 粗线,
- *   1:1 逐像素取样才能保留路网形状。
- *   目标: 输出 64px 覆盖 TARGET_M=1000m(源窗 = 输出窗 = 64×64, 1:1, 源 m/px
- *   = TARGET_M/64 = 15.625, 理论输出同 15.625 m/px);
- *   瓦片: z = clamp(round(log2(156543.03392·cos(lat)/(TARGET_M/64))), 12, 15),
- *     以 cur 为中心从瓦片拼图上直接抠 64×64(至多 2×2 片), 逐像素道路判定;
+ * 缩放与瓦片数学(T9 返修: 视野回正 ~1km, 恢复 v0.9.1 的 1:1 采样几何):
+ *   瓦片级: z = clamp(round(log2(156543.03392·cos(lat)/(TARGET_M/64))), 12, 15)
+ *     (基础 zoom 推导沿 v0.9.1 公式原样), 以 cur 为中心从瓦片拼图上直接抠
+ *     64×64(至多 2×2 片, 1:1 采样, 无降采样), 输出米/像素 = E·cos/2^z;
+ *   静态图级: zoom = z + 1、size 128×128 —— 要把同样 TARGET_M 装进 128px, m/px
+ *     需减半(= E·cos/2^(z+1)), 128px 源窗覆盖 ≈ 瓦片级 z 的 64px 覆盖; 解码后
+ *     2× 盒式均值回 64×64, 输出米/像素 = 2·(E·cos/2^(z+1)) = E·cos/2^z ——
+ *     与瓦片级严格一致(两级输出窗同视野, 路线投影同一比例, 来源切换无缩放跳变);
  *   ── 演算两组(评审复核用) ──
  *   深圳 lat=22.5°: cos=0.9238795 → 156543.03392×0.9238795 = 144626.9
- *     ÷15.625 = 9256.1 → log2 = 13 + log2(9256.1/8192) = 13.18 → round = 13
- *     → z13 源 17.654 m/px, 64px 裁剪覆盖 1129.9m ≈ 1km ✓
- *   北纬30° lat=30°: cos=0.866025 → 156543.03392×0.866025 = 135567.7
- *     ÷15.625 = 8676.3 → log2 = 13.08 → round = 13 → 64px 覆盖 1059.1m
- *   (整数 zoom 量化导致实际视野在 1000m 附近小幅浮动, 属固有误差)
- *   静态图: 要把同样 1000m 装进 128px → m/px 减半 → zoom = z + 1、size 128×128,
- *     解码后 2× 盒式降采样回 64px(2×2 取均值; 道路 3~6px 制图线保留为 1.5~3px),
- *     输出米/像素与瓦片级完全一致(取代上一版 z−1 规则);
+ *     ÷15.625 = 9256.1 → log2 = 13.18 → round = 13
+ *     瓦片级: z13 源 17.654 m/px, 64px 覆盖 1129.9m ≈ 1.1km;
+ *     静态图级: z14 源 8.827 m/px, 128px 窗覆盖 1129.9m, 2× 均值 → 17.654 m/px
+ *     —— 两级窗与比例逐项相等 ✓(高德瓦片 z13~14 主干道路 3~6px 制图线 1:1
+ *     逐像素取样保留路网形状, 经量化由"道路白灰/底·纸白"调色板匹配呈现)。
+ *   北纬30° lat=30°: cos=0.866025 → 135567.7 ÷15.625 = 8676.3 → log2 = 13.08 → 13
+ *     (瓦片级 z13 源 16.548 m/px, 64px 覆盖 1059.1m; 静态图级 z14 2× 同值)。
+ *   (整数 zoom 量化导致实际视野在 TARGET_M 附近小幅浮动, 属固有误差);
  *   世界像素(slippy): px=(lon+180)/360·256·2^z; py=(1−ln(tan(φ)+sec(φ))/π)/2·256·2^z;
- *   高层级个别瓦片缺失: 逐片失败已记日志并跳过, 剩余片拼图仍有效(全部缺失才降级);
+ *   高层级个别瓦片缺失: 瓦片画布先铺底·纸白(调色板 0), 逐片失败已记日志并跳过,
+ *     剩余片拼图仍有效(全部缺失才降级);
  *   路线投影: cur 锚定 + 该级实际米/像素的同一仿射(与路网严格对齐);
  *   [TARGET_M] 保持在常量区可调(改 1000 → 其它视野, 其余推导全部随动)。
  *
- * 单色化(二次返工起改逐像素判定):
- *   L = 0.299R + 0.587G + 0.114B; 道路 ⇔ L ≥ 190 且 (max(R,G,B)−min(R,G,B)) ≤ 24
- *   (1:1 采样下每个输出像素就是一个源像素, 不再 s×s 块占比聚合;
- *    静态图级先 128→64 2× 盒均值再逐像素判定)
- *   roadMask 总占比 <2% 或 >70% → 判定失效 → 降级下一级(安全网: 防整图浅色误判)
- *   底图点阵: out(x,y) = roadMask 且 x 偶且 y 偶
- *   (25% 点阵; 原 50% 棋盘在密集城区抖成白噪声淹没路线, 减半墨量弱化底图)
+ * 16 色量化(docs/PROTOCOL_V3.md §V3-2, 逐像素最近色匹配, 无重量化算法):
+ *   匹配色板 = 固化调色板 v1 全 16 色【剔除语义色 5/7/6/13/14】(防品红/白/黑/亮黄/
+ *   橙"抢走"自然色像素), 每像素取 RGB888 欧氏距离(整数平方距离)最近的可匹配色;
+ *   道路占比安全网沿 2%/70% 阈值, 判定对象改为"量化结果中索引 0/1/12 之和":
+ *   <2%(整图无白系路网, 如纯水面/纯绿地) 或 >70%(白系淹没一切) → 判定失效 →
+ *   降级下一级(安全网: 防极端样本花屏)。
  *
- * 叠加要素(C 节): 绘制层次自底向上为
- *   ① 底图 25% 点阵 → ② 路线 4×4 黑走廊(清掉底图, 黑描边) → ③ 路线 2×2 白芯
- *   → ④ 位置点 6×6 清空(分离圈) → ⑤ 位置点 4×4 实心白。
- *   黑描边白芯 = 折线先整条画 4×4 清走廊、再整条画 2×2 置亮, 任何底图密度下
- *   路线都是第一视觉。投影与 MinimapEncoder 同一仿射公式形状(线性经纬差 +
- *   y 翻转 + round + clamp), 但【锚定当前位置视野而非路线包围盒】, 比例取该级
- *   底图的实际米/像素 —— 路线与路网严格对齐。
+ * 叠加要素(v0.10, 量化后【强制 stamping】保证醒目):
+ *   ① 路线: Bresenham 2×2 索引 5(品红) —— "品红粗路线";
+ *   ② 位置点: 6×6 索引 6(黑描边) 内嵌 4×4 索引 7(白芯) —— "白色箭头+黑描边"。
+ *   与参考图扁平彩色底图风格一致(水蓝/绿地绿/建筑灰可辨, 品红路线第一视觉)。
+ *   投影与 v0.9.1 同一公式形状(线性经纬差 + y 翻转 + round + clamp), 但【锚定当前
+ *   位置视野而非路线包围盒】, 比例取该级底图的实际米/像素。
  * [projectCur] 对外暴露同源投影(校正单裁决 2): 合成位图生效期间, 逐秒 #p
- * 用它投影, 消除 #p 与位图的坐标基准跳变(随 TARGET_M 常量自动适应)。
+ *   用它投影, 消除 #p 与位图的坐标基准跳变; 彩色帧与 1-bit 帧一样写投影上下文。
+ *
+ * 打包(V3-1 半字节序, 写死): 每字节【高半字节 = 行内较左像素, 低半字节 = 右侧像素】,
+ *   行序上→下; 64×64 → 2048B → 76 条(MTU≥61, chunk=27)或 256 条(MTU23, chunk=8)
+ *   "#c" 行, 分片与流量控制由 HudService 按 V3-3 跨拍续发。
  *
  * 静态图 URL(≤8KB 控制): paths=5,0x0000FF,1:{polyline}(weight=5/高对比深蓝/
  * 不透明, 无填充); 抽稀 = 每第 N 点取一 + 首尾必含, N = ceil(点数/380) 起步,
@@ -84,20 +91,20 @@ object MapBitmapComposer {
 
     private const val TAG = "MapComposer"
 
-    // ---- 视野与缩放(二次返工: 1:1 采样 + 1000m 视野, 演算见类头) ----
+    // ---- 视野与缩放(T9 返修: 恢复 v0.9.1 的 1:1 采样 + TARGET_M 视野, 演算见类头) ----
     /** 目标视野米数(输出 64px 覆盖此视野; 推导与深圳/北纬30°演算见类头) */
     private const val TARGET_M = 1000.0
-    /** 输出位图边长 = HudProtocol.MAP_W(64); 1:1 采样下源窗 = 输出窗 */
+    /** 输出位图边长 = HudProtocol.MAP_W(64); 1:1 采样下瓦片级源窗 = 输出窗 */
     private const val OUT_PX = 64
     /** 静态图 128px → 64px 的 2× 盒式降采样因子(zoom=z+1 时输出与瓦片级 1:1 一致) */
     private const val S_STATIC = 2
-    /** 源米/像素 = TARGET_M/OUT_PX = 1000/64 = 15.625(1:1 采样, 源窗=输出窗;
+    /** 基准源米/像素 = TARGET_M/OUT_PX = 1000/64 = 15.625(1:1 采样, 源窗=输出窗;
      *  整数 zoom 取整导致实际值小幅浮动, 演算见类头) */
     private const val M_PER_PX_SRC = TARGET_M / OUT_PX
     /** 赤道处 z=0 每像素米数(256px 瓦片, slippy 标准常数) */
     private const val EARTH_M_PER_PX_Z0 = 156543.03392
     /** 1000m 视野落在中层级(深圳/北纬30° 演算均 z=13; 钳 12..15 留纬度/取整裕量,
-     *  webrd style=7 支持到 17) */
+     *  webrd style=7 支持到 17; 静态图级再取 z+1, 上界 16 仍在高德静态图支持域) */
     private const val Z_MIN = 12
     private const val Z_MAX = 15
     /** 纬差 1° 近似米数(仿射投影用, 与高德骑行场景精度匹配) */
@@ -113,11 +120,42 @@ object MapBitmapComposer {
     /** 响应字节上限(防御: 静态图/瓦片正常几 KB~几十 KB) */
     private const val MAX_RESP_BYTES = 512 * 1024
 
-    // ---- 单色化阈值(写死; 真机若常见"判定失效"日志在此调参) ----
-    private const val ROAD_L_MIN = 190
-    private const val ROAD_CHROMA_MAX = 24
+    // ---- 量化安全网阈值(沿 v0.9.1 道路占比 2%/70%, 判定对象改为量化索引 0/1/12 之和;
+    //      真机若常见"安全网失效"日志在此调参) ----
     private const val MASK_RATIO_MIN = 0.02
     private const val MASK_RATIO_MAX = 0.70
+
+    // ---- 16 色固化调色板 v1(docs/PROTOCOL_V3.md §V3-2, RGB888 列; 固件端按
+    //      rgb565=(R>>3)<<11|(G>>2)<<5|(B>>3) 固化, App 只用 RGB888 做匹配) ----
+    private val PALETTE_RGB888 = intArrayOf(
+        0xF0F0EA,   //  0 底·纸白 (240,240,234)
+        0xE0E0DC,   //  1 道路白灰 (224,224,220)
+        0xA5D7FF,   //  2 水系蓝 (165,215,255)
+        0xB4E6A8,   //  3 绿地绿 (180,230,168)
+        0xD0C8BE,   //  4 建筑灰 (208,200,190)
+        0xEC008C,   //  5 品红路线 (236,0,140)   —— 语义色, 仅叠加
+        0x000000,   //  6 黑描边 (0,0,0)          —— 语义色, 仅叠加
+        0xFFFFFF,   //  7 位置箭头白 (255,255,255) —— 语义色, 仅叠加
+        0xB4B4B4,   //  8 铁路灰 (180,180,180)
+        0x8CC878,   //  9 林地深绿 (140,200,120)
+        0x78AADC,   // 10 深水 (120,170,220)
+        0xE0D8C8,   // 11 浅建筑 (224,216,200)
+        0xCCCCCC,   // 12 道路描边灰 (204,204,204)
+        0xFFDC78,   // 13 主路黄 (255,220,120)    —— 语义色, 仅叠加
+        0xFF963C,   // 14 橙警示 (255,150,60)     —— 语义色, 仅叠加
+        0x404040    // 15 深灰 (64,64,64)
+    )
+
+    /** 底图最近色匹配【可参与】的调色板索引 = 全 16 色剔除语义色 5/6/7/13/14(契约
+     *  V3-2: 语义色只由叠加步骤显式 stamping, 不参与匹配, 防抢走自然色像素) */
+    private val BASE_MATCH_INDICES = intArrayOf(0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 15)
+
+    /** 语义色索引: 品红路线(叠加) */
+    private const val IDX_ROUTE = 5
+    /** 语义色索引: 黑描边(位置点分离圈) */
+    private const val IDX_POS_RING = 6
+    /** 语义色索引: 位置白芯 */
+    private const val IDX_POS_CORE = 7
 
     // ---- URL ----
     private const val STATIC_URL_BASE = "https://restapi.amap.com/v3/staticmap"
@@ -131,9 +169,9 @@ object MapBitmapComposer {
     private val inFlight = AtomicBoolean(false)
 
     // ---- 最近一次合成位图的投影上下文(T5 校正单裁决 2) ----
-    // finishBits 在位图产出时写入(io 单线程), 纯折线帧置 null; projectCur 在主线程
+    // finishColor 在位图产出时写入(io 单线程), 纯折线帧置 null; projectCur 在主线程
     // 读(@Volatile 保证可见)。供 HudService 把逐秒 #p 投进当前生效位图, 消除
-    // "#p 包围盒投影 vs 位图 cur 锚定投影"的基准跳变。
+    // "#p 包围盒投影 vs 位图 cur 锚定投影"的基准跳变。彩色帧与 1-bit 合成帧同待遇。
     @Volatile private var lastAnchor: Pair<Double, Double>? = null   // 该帧锚点(=合成时的 cur)
     @Volatile private var lastMPerPxOut = 0.0                        // 该帧输出米/像素
 
@@ -164,12 +202,13 @@ object MapBitmapComposer {
     /**
      * 异步合成底图缩略图(降级链见类头), 结果经 main handler 回调
      * onDone(result, source); 永不阻塞导航数据路径。source 取值:
-     * "staticmap" / "tile" / "polyline"。任一级失败静默降级并 Log.i 记原因。
+     * "staticmap" / "tile"(彩色, result.color 非空) | "polyline"(1-bit, result.mono 非空)。
+     * 任一级失败静默降级并 Log.i 记原因。
      */
     fun composeAsync(
         route: List<Pair<Double, Double>>,
         cur: Pair<Double, Double>,
-        onDone: (MinimapResult, String) -> Unit
+        onDone: (MapComposeResult, String) -> Unit
     ) {
         // 单飞: 上一张未完成(composeAsync ~ onDone 之间)直接跳过本轮(工单 A)
         if (!inFlight.compareAndSet(false, true)) {
@@ -179,7 +218,7 @@ object MapBitmapComposer {
         val routeSnap = route.toList()   // 快照: NaviController 可能并发发布新路线
         val t0 = System.currentTimeMillis()
         ioPool.execute {
-            var out: Pair<MinimapResult, String>? = null
+            var out: Pair<MapComposeResult, String>? = null
             try {
                 // ① 高德静态地图(Web 服务 Key, 主): Key 空串整级跳过(工单接线约定)
                 val webKey = BuildConfig.AMAP_WEB_KEY
@@ -190,15 +229,18 @@ object MapBitmapComposer {
                 }
                 // ② webrd 瓦片(备)
                 if (out == null) out = tryTiles(routeSnap, cur, t0 + TOTAL_BUDGET_MS)
-                // ③ 纯折线(兜底): 调既有 MinimapEncoder(只调用, 不改公开函数)
+                // ③ 纯折线(兜底, 不变): 调既有 MinimapEncoder(只调用, 不改公开函数),
+                //    1-bit #G/#g 通道(协议 v2 原样)
                 if (out == null) {
-                    out = Pair(MinimapEncoder.encode(routeSnap, cur), "polyline")
+                    out = Pair(MapComposeResult(null, MinimapEncoder.encode(routeSnap, cur)), "polyline")
                     Log.i(TAG, "[底图] 纯折线兜底 耗时=${System.currentTimeMillis() - t0}ms")
                 }
             } catch (e: Exception) {
                 Log.i(TAG, "[底图] 合成异常(${e.javaClass.simpleName}: ${e.message}) → 纯折线兜底")
             }
-            if (out == null) out = Pair(MinimapEncoder.encode(routeSnap, cur), "polyline")
+            if (out == null) {
+                out = Pair(MapComposeResult(null, MinimapEncoder.encode(routeSnap, cur)), "polyline")
+            }
             val res = out.first
             val src = out.second
             if (src == "polyline") {
@@ -214,26 +256,27 @@ object MapBitmapComposer {
         }
     }
 
-    // ==================== ① 高德静态地图(主) ====================
+    // ==================== ① 高德静态地图(主, 彩色) ====================
 
     /**
-     * 静态图级。paths 让 API 直接画路线(weight=5/深蓝/不透明, 抽稀控 URL ≤8KB);
-     * 响应成功为 PNG(128×128), 失败为 JSON(status!="1"); 解码后 2× 盒式降采样
-     * (128→64, 道路 3~6px 制图线保留为 1.5~3px)再逐像素道路判定, 最后叠加自身
-     * 投影的黑描边白芯路线与 4×4 位置点。
-     * 成功返回 (结果, "staticmap"), 失败返回 null(已记日志)。
+     * 静态图级(v0.10 彩色)。paths 让 API 直接画路线(weight=5/深蓝/不透明, 抽稀控
+     * URL ≤8KB); 响应成功为 PNG(128×128), 失败为 JSON(status!="1")。zoom = 基础
+     * z + 1(T9 返修: 128px 源窗覆盖 ≈ 瓦片级 64px 窗, 演算见类头), 解码后 2× 盒式
+     * 均值回 64×64 RGB → 最近色量化(含安全网) → 强制 stamping 路线/位置点 →
+     * 2048B 打包。成功返回 (彩色结果, "staticmap"), 失败返回 null(已记日志)。
      */
     private fun tryStaticMap(
         route: List<Pair<Double, Double>>,
         cur: Pair<Double, Double>,
         webKey: String,
         deadline: Long
-    ): Pair<MinimapResult, String>? {
+    ): Pair<MapComposeResult, String>? {
         val t0 = System.currentTimeMillis()
         try {
-            // 二次返工: zoom = 基础 z + 1、size 128×128 —— 要把 1000m 装进 128px,
-            // m/px 需减半(= EARTH·cos/2^(z+1)), 128px 源窗覆盖 ≈ 瓦片级 z 的 64px
-            // 覆盖; 2× 盒式降采样回 64px 后输出米/像素与瓦片级完全一致
+            // T9 返修: zoom = 基础 z + 1 —— 要把 TARGET_M 装进 128px, m/px 需减半
+            // (= E·cos/2^(z+1)), 128px 源窗覆盖 ≈ 瓦片级 z 的 64px 覆盖; 2× 盒式
+            // 降采样回 64px 后输出米/像素 = 2·(E·cos/2^(z+1)) = E·cos/2^z,
+            // 与瓦片级 1:1 严格一致(两级同视野同比例, 路线投影共用)
             val zStatic = baseZoom(cur.first) + 1
             val url = buildStaticUrl(cur, route, zStatic, webKey)
             if (url == null) {
@@ -264,18 +307,18 @@ object MapBitmapComposer {
                 // 防御: 返回尺寸与请求不符时缩放到 128×128 再走统一管线
                 bmp = Bitmap.createScaledBitmap(bmp, STATIC_PX, STATIC_PX, true)
             }
-            // 2× 盒式降采样(128→64, 2×2 取均值)后逐像素道路判定
+            // 2× 盒式均值(128→64) → 最近色量化(含安全网, 失效则降级下一级)
             val px128 = IntArray(STATIC_PX * STATIC_PX)
             bmp.getPixels(px128, 0, STATIC_PX, 0, 0, STATIC_PX, STATIC_PX)
-            val mask = pixelsToRoadMask(boxAverage2x(px128, STATIC_PX))
-                ?: run { logFail("静态图", "道路判定失效(占比越界)", t0); return null }
-            // 静态图 2× 降采样后实际米/输出像素 = S_STATIC · (EARTH·cos(lat)/2^zStatic),
-            // 与瓦片级 1:1 完全一致(zStatic = z+1), 路线投影同比例(与路网对齐)
+            val idx = quantizeToIndices(boxAverage2x(px128, STATIC_PX))
+                ?: run { logFail("静态图", "量化安全网失效(白系占比越界)", t0); return null }
+            // 静态图 2× 均值后实际米/输出像素 = S_STATIC · (E·cos/2^zStatic)
+            // = E·cos/2^z, 与瓦片级完全一致(zStatic = z+1), 路线投影同比例
             val mPerPxOut = S_STATIC * EARTH_M_PER_PX_Z0 *
                 cos(Math.toRadians(cur.first)) / 2.0.pow(zStatic)
             Log.i(TAG, "[底图] 静态图 成功: ${bmp.width}x${bmp.height} " +
                 "zoom=$zStatic 耗时=${System.currentTimeMillis() - t0}ms")
-            return Pair(finishBits(mask, route, cur, mPerPxOut), "staticmap")
+            return Pair(MapComposeResult(finishColor(idx, route, cur, mPerPxOut), null), "staticmap")
         } catch (e: Exception) {
             logFail("静态图", "异常 ${e.javaClass.simpleName}: ${e.message}", t0)
             return null
@@ -328,26 +371,28 @@ object MapBitmapComposer {
         sb.append(String.format(Locale.US, "%.6f,%.6f", p.second, p.first)) // lon,lat
     }
 
-    // ==================== ② webrd 瓦片(备) ====================
+    // ==================== ② webrd 瓦片(备, 彩色) ====================
 
     /**
-     * 瓦片级。以当前位置世界像素为中心直接抠 64×64 裁剪窗(1:1 采样, 至多 2×2 片),
-     * 逐片下载(connect/read = min(2s, 剩余总预算), 预算耗尽中断剩余片)拼合后
-     * 逐像素道路判定。成功返回 (结果, "tile"), 失败返回 null。
+     * 瓦片级(v0.10 彩色, T9 返修恢复 1:1)。以当前位置世界像素为中心直接抠
+     * 64×64 裁剪窗(1:1 采样, 无降采样, 至多 2×2 片), 逐片下载(connect/read =
+     * min(2s, 剩余总预算), 预算耗尽中断剩余片)拼合后直接逐像素走量化+叠加。
+     * 画布先铺底·纸白(调色板 0): 个别瓦片缺失时缺区呈纸白而非透明黑,
+     * 量化仍得自然色块。成功返回 (彩色结果, "tile"), 失败返回 null。
      */
     private fun tryTiles(
         route: List<Pair<Double, Double>>,
         cur: Pair<Double, Double>,
         deadline: Long
-    ): Pair<MinimapResult, String>? {
+    ): Pair<MapComposeResult, String>? {
         val t0 = System.currentTimeMillis()
         try {
             val lat = cur.first
-            val z = baseZoom(lat)   // 钳 12..15(二次返工公式, 演算见 baseZoom)
+            val z = baseZoom(lat)   // 钳 12..15(基础 zoom 推导沿 v0.9.1 公式, 演算见 baseZoom)
             val cpx = lonToPx(cur.second, z)
             val cpy = latToPy(lat, z)
-            // 裁剪窗 = 输出窗 64×64(1:1, 不降采样): 高德瓦片 z13~14 主干路是
-            // 3~6px 制图线宽, 1:1 逐像素取样才能保留路网形状(二次返工依据)
+            // 裁剪窗 = 输出窗 64×64(T9 返修: 1:1, 无降采样): 高德瓦片 z13~14 主干路
+            // 是 3~6px 制图线宽, 1:1 逐像素取样保留路网形状(量化由调色板呈现)
             val left = cpx.roundToInt() - OUT_PX / 2
             val top = cpy.roundToInt() - OUT_PX / 2
             // 裁剪窗覆盖的瓦片范围: floorDiv 保证负索引也正确(实际中国境内恒正)
@@ -356,6 +401,8 @@ object MapBitmapComposer {
             val ty0 = Math.floorDiv(top, TILE_PX)
             val ty1 = Math.floorDiv(top + OUT_PX - 1, TILE_PX)
             val agg = Bitmap.createBitmap(OUT_PX, OUT_PX, Bitmap.Config.ARGB_8888)
+            // 缺片兜底: 未覆盖区铺"底·纸白"(量化后即纸白色块, 与扁平地图风格一致)
+            agg.eraseColor(0xFFF0F0EA.toInt())
             val canvas = Canvas(agg)
             var ok = 0
             for (ty in ty0..ty1) {
@@ -387,15 +434,15 @@ object MapBitmapComposer {
                 logFail("瓦片", "无一瓦片可用", t0)
                 return null
             }
-            // 1:1: 拼合图即 64×64 输出窗, 直接逐像素道路判定(无降采样)
+            // 1:1: 拼合图即 64×64 输出窗, 直接逐像素量化(与静态图级同一套量化+叠加)
             val px = IntArray(OUT_PX * OUT_PX)
             agg.getPixels(px, 0, OUT_PX, 0, 0, OUT_PX, OUT_PX)
-            val mask = pixelsToRoadMask(px)
-                ?: run { logFail("瓦片", "道路判定失效(占比越界)", t0); return null }
-            // 瓦片级 1:1 实际米/输出像素 = EARTH·cos(lat)/2^z
+            val idx = quantizeToIndices(px)
+                ?: run { logFail("瓦片", "量化安全网失效(白系占比越界)", t0); return null }
+            // 瓦片级 1:1 实际米/输出像素 = E·cos/2^z
             val mPerPxOut = EARTH_M_PER_PX_Z0 * cos(Math.toRadians(lat)) / 2.0.pow(z)
             Log.i(TAG, "[底图] 瓦片 成功: $ok 片 z=$z 耗时=${System.currentTimeMillis() - t0}ms")
-            return Pair(finishBits(mask, route, cur, mPerPxOut), "tile")
+            return Pair(MapComposeResult(finishColor(idx, route, cur, mPerPxOut), null), "tile")
         } catch (e: Exception) {
             logFail("瓦片", "异常 ${e.javaClass.simpleName}: ${e.message}", t0)
             return null
@@ -403,10 +450,9 @@ object MapBitmapComposer {
     }
 
     /**
-     * 二次返工公式: z = clamp(round(log2(156543.03392·cos(lat)/(TARGET_M/64))), 12, 15)。
-     * 与 log2(EARTH·cos(lat)/M_PER_PX_SRC) 严格等价(M_PER_PX_SRC = TARGET_M/64)。
+     * 基础 zoom 公式(沿 v0.9.1): z = clamp(round(log2(156543.03392·cos(lat)/(TARGET_M/64))), 12, 15)。
      * 演算: 深圳 lat=22.5° → 144626.9/15.625 = 9256.1 → log2=13.18 → 13
-     *       (z13 源 17.654 m/px, 64px 覆盖 1129.9m ≈ 1km);
+     *       (z13 源 17.654 m/px, 64px 覆盖 1129.9m ≈ 1.1km);
      *       北纬30° lat=30° → 135567.7/15.625 = 8676.3 → log2=13.08 → 13
      *       (64px 覆盖 1059.1m)。
      */
@@ -431,34 +477,69 @@ object MapBitmapComposer {
             "?lang=zh_cn&size=1&scale=1&style=7&x=$tx&y=$ty&z=$z"
     }
 
-    // ==================== 公共尾: 掩膜 → 点阵 → 叠加 → 打包 ====================
+    // ==================== 公共尾: 量化 → 叠加 → 半字节打包(彩色) ====================
 
     /**
-     * 道路掩膜 → 25% 点阵 → 叠加路线/位置点 → 打包 [MinimapResult](复用既有类型,
-     * bytes 512B + posX/posY/hasPos)。
+     * 64×64 RGB 像素数组 → 最近色量化为 16 色索引阵 + 道路占比安全网, 判定失效
+     * 返回 null(调用方降级下一级):
+     *   每像素: 在 [BASE_MATCH_INDICES](剔除语义色 5/6/7/13/14, 契约 V3-2)内取
+     *   RGB888 欧氏距离(整数平方距离, 避免浮点/开方)最近的调色板色, 平局取更低索引;
+     *   安全网沿 2%/70% 阈值, 判定对象 = 量化结果中索引 0(纸白)/1(道路白灰)/
+     *   12(道路描边灰)之和: <2%(纯水面/纯绿地等无路网样本) 或 >70%(白系淹没一切)
+     *   → 判定失效。
+     */
+    private fun quantizeToIndices(px: IntArray): IntArray? {
+        val out = IntArray(OUT_PX * OUT_PX)
+        var whiteish = 0
+        for (i in px.indices) {
+            val c = px[i]
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            var best = 0
+            var bestD = Int.MAX_VALUE
+            for (k in BASE_MATCH_INDICES) {
+                val pc = PALETTE_RGB888[k]
+                val dr = r - (pc shr 16 and 0xFF)
+                val dg = g - (pc shr 8 and 0xFF)
+                val db = b - (pc and 0xFF)
+                val d = dr * dr + dg * dg + db * db
+                if (d < bestD) {   // 严格小于 → 平局归先出现(更低)索引, 结果确定
+                    bestD = d
+                    best = k
+                }
+            }
+            out[i] = best
+            if (best == 0 || best == 1 || best == 12) whiteish++
+        }
+        val ratio = whiteish.toDouble() / (OUT_PX * OUT_PX)
+        if (ratio < MASK_RATIO_MIN || ratio > MASK_RATIO_MAX) return null
+        return out
+    }
+
+    /**
+     * 量化索引阵 → 强制 stamping 叠加 → 打包 [ColorMapResult]。
+     * 叠加(v0.10, 量化后【强制】保证醒目):
+     *   ① 路线整条 Bresenham 2×2 索引 5(品红粗路线);
+     *   ② 位置点 6×6 索引 6(黑描边圈) 内嵌 4×4 索引 7(白芯)。
      * @param mPerPxOut 该级底图的实际米/输出像素(路线投影必须同比例)
      */
-    private fun finishBits(
-        mask: BooleanArray,
+    private fun finishColor(
+        idx: IntArray,
         route: List<Pair<Double, Double>>,
         cur: Pair<Double, Double>,
         mPerPxOut: Double
-    ): MinimapResult {
-        val img = BooleanArray(OUT_PX * OUT_PX)
-        for (y in 0 until OUT_PX) {
-            for (x in 0 until OUT_PX) {
-                val i = y * OUT_PX + x
-                // 底图 = roadMask 且 x 偶且 y 偶: 25% 点阵(真机可读性返工 —— 原 50%
-                // 棋盘在密集城区抖成白噪声淹没路线, 减半墨量弱化底图)
-                img[i] = mask[i] && (x and 1) == 0 && (y and 1) == 0
-            }
+    ): ColorMapResult {
+        if (route.isNotEmpty()) {
+            drawRoutePolyline(idx, route, cur, mPerPxOut, size = 2, v = IDX_ROUTE, off = 0)
         }
-        overlayRouteAndPos(img, route, cur, mPerPxOut)
         val pos = project(cur.first, cur.second, cur, mPerPxOut)   // cur=锚点 → (32,32)
+        fillBox(idx, pos.first - 3, pos.second - 3, 6, IDX_POS_RING)   // 6×6 黑描边圈
+        fillBox(idx, pos.first - 2, pos.second - 2, 4, IDX_POS_CORE)   // 4×4 白芯
         // 记录本帧投影上下文(裁决 2): projectCur 据此把逐秒 #p 投进本帧位图
         lastAnchor = cur
         lastMPerPxOut = mPerPxOut
-        return MinimapResult(packBits(img), pos.first, pos.second, true)
+        return ColorMapResult(packNibbles(idx), pos.first, pos.second)
     }
 
     /**
@@ -492,65 +573,37 @@ object MapBitmapComposer {
     }
 
     /**
-     * 64×64 输出窗像素数组 → 道路掩膜(逐像素判定, 二次返工起不再块聚合),
-     * 判定失效返回 null:
-     *   每像素: L = 0.299R+0.587G+0.114B; 道路 ⇔ L≥190 且 (max−min)≤24(浅色路网);
-     *   roadMask 总占比 <2% 或 >70% → 判定失效。
+     * 64×64 索引阵 → 2048B(4bit/像素, 行序上→下)。
+     * 半字节序(契约 V3-1 写死): 每字节【高半字节 = 行内较左像素, 低半字节 = 右侧像素】。
+     * ── 手算样例(评审复核用) ── 设首行前 4 像素索引为 [1,2,3,4]:
+     *   bytes[0] = (1 shl 4) or 2 = 0x12
+     *   bytes[1] = (3 shl 4) or 4 = 0x34
+     *   即固件断言"首字节 0x12 → 像素(0,0)=1、(1,0)=2"(PROTOCOL_V3 V3-7)。
+     * 行内恒按 (x 偶, x+1 奇) 配对: bytes[y*32 + (x/2)]。
      */
-    private fun pixelsToRoadMask(px: IntArray): BooleanArray? {
-        val out = BooleanArray(OUT_PX * OUT_PX)
-        var roadTotal = 0
-        for (i in px.indices) {
-            val c = px[i]
-            val r = (c shr 16) and 0xFF
-            val g = (c shr 8) and 0xFF
-            val b = c and 0xFF
-            val mx = maxOf(r, g, b)
-            val mn = minOf(r, g, b)
-            val lum = 0.299 * r + 0.587 * g + 0.114 * b
-            if (lum >= ROAD_L_MIN && mx - mn <= ROAD_CHROMA_MAX) {
-                out[i] = true
-                roadTotal++
+    private fun packNibbles(idx: IntArray): ByteArray {
+        val bytes = ByteArray(HudProtocol.COLOR_MAP_BYTES)
+        for (y in 0 until OUT_PX) {
+            val rowBase = y * (OUT_PX / 2)
+            for (x in 0 until OUT_PX step 2) {
+                bytes[rowBase + (x ushr 1)] =
+                    ((idx[y * OUT_PX + x] shl 4) or idx[y * OUT_PX + x + 1]).toByte()
             }
         }
-        val ratio = roadTotal.toDouble() / (OUT_PX * OUT_PX)
-        if (ratio < MASK_RATIO_MIN || ratio > MASK_RATIO_MAX) return null
-        return out
+        return bytes
     }
 
     /**
-     * 叠加要素(真机可读性返工): 路线 = 黑描边白芯 —— ②整条折线 4×4 黑走廊
-     * (清掉底图点阵) + ③整条折线 2×2 白芯(居中偏移 +1,+1, 四周各留 1px 黑边);
-     * 两遍分开画而非逐段交替, 否则后段黑走廊会清掉前段白芯。
-     * ④⑤ 位置点先 6×6 清空(分离圈)再 4×4 实心白(不变)。
-     * 绘制层次: ①底图 25% 点阵 → ②黑走廊 → ③白芯 → ④分离圈 → ⑤位置点。
-     */
-    private fun overlayRouteAndPos(
-        img: BooleanArray,
-        route: List<Pair<Double, Double>>,
-        cur: Pair<Double, Double>,
-        mPerPxOut: Double
-    ) {
-        if (route.isNotEmpty()) {
-            drawRoutePolyline(img, route, cur, mPerPxOut, size = 4, v = false, off = 0)   // ② 黑走廊
-            drawRoutePolyline(img, route, cur, mPerPxOut, size = 2, v = true, off = 1)    // ③ 白芯(居中)
-        }
-        val pc = project(cur.first, cur.second, cur, mPerPxOut)
-        fillBox(img, pc.first - 3, pc.second - 3, 6, false)   // ④ 6×6 清空(分离圈)
-        fillBox(img, pc.first - 2, pc.second - 2, 4, true)    // ⑤ 4×4 实心位置点
-    }
-
-    /**
-     * 整条路线折线按 size×size 章内偏移 (off,off) 盖 v 值 —— 黑走廊/白芯两遍共用
-     * 同一投影与 Bresenham 像素序, 保证白芯严格落在走廊中轴上。
+     * 整条路线折线按 size×size 章内偏移 (off,off) 盖调色板索引 v —— 彩色叠加共用
+     * 同一投影与 Bresenham 像素序(与 v0.9.1 单色版同形状, 载体由布尔阵改为索引阵)。
      */
     private fun drawRoutePolyline(
-        img: BooleanArray,
+        img: IntArray,
         route: List<Pair<Double, Double>>,
         cur: Pair<Double, Double>,
         mPerPxOut: Double,
         size: Int,
-        v: Boolean,
+        v: Int,
         off: Int
     ) {
         var prev = project(route[0].first, route[0].second, cur, mPerPxOut)
@@ -585,12 +638,12 @@ object MapBitmapComposer {
 
     /**
      * Bresenham 直线(与 MinimapEncoder 同一经典整数算法), 每步盖 size×size 方块
-     * (章内偏移 off,off; 4×4 黑走廊 / 2×2 白芯两遍共用), 越界由 fillBox 裁剪。
+     * (章内偏移 off,off), 越界由 fillBox 裁剪。
      */
     private fun bresenham(
-        img: BooleanArray,
+        img: IntArray,
         x0: Int, y0: Int, x1: Int, y1: Int,
-        size: Int, v: Boolean, off: Int
+        size: Int, v: Int, off: Int
     ) {
         var x = x0
         var y = y0
@@ -614,8 +667,8 @@ object MapBitmapComposer {
         }
     }
 
-    /** size×size 方块整体置 v(true=实心 / false=清空), 越界裁剪 */
-    private fun fillBox(img: BooleanArray, x0: Int, y0: Int, size: Int, v: Boolean) {
+    /** size×size 方块整体盖调色板索引 v, 越界裁剪 */
+    private fun fillBox(img: IntArray, x0: Int, y0: Int, size: Int, v: Int) {
         for (dy in 0 until size) {
             val y = y0 + dy
             if (y < 0 || y >= OUT_PX) continue
@@ -625,20 +678,6 @@ object MapBitmapComposer {
                 img[y * OUT_PX + x] = v
             }
         }
-    }
-
-    /** 64×64 布尔阵 → 512B(行序上→下, 每字节 MSB-first)—— 与 MinimapEncoder 同一布局 */
-    private fun packBits(img: BooleanArray): ByteArray {
-        val bytes = ByteArray(HudProtocol.MAP_BYTES)
-        for (y in 0 until OUT_PX) {
-            for (x in 0 until OUT_PX) {
-                if (img[y * OUT_PX + x]) {
-                    val idx = y * (OUT_PX / 8) + (x ushr 3)
-                    bytes[idx] = (bytes[idx].toInt() or (0x80 ushr (x and 7))).toByte()
-                }
-            }
-        }
-        return bytes
     }
 
     // ==================== 网络与日志 ====================
@@ -698,3 +737,24 @@ object MapBitmapComposer {
         Log.i(TAG, "[底图] 请求失败($reason) url=${urlStr.substring(0, minOf(96, urlStr.length))}…")
     }
 }
+
+/**
+ * v0.10 彩色合成结果(顶层类, 沿 MinimapResult/NavInfoLite 先例避免跨编译单元
+ * 嵌套解析问题): bytes 每次 [MapBitmapComposer.finishColor] 新建 2048B 数组
+ * (4bit/像素索引, 半字节序见 packNibbles 类头), 无共享, 调用方可直接分片发送。
+ */
+data class ColorMapResult(
+    val bytes: ByteArray,   // 2048B 索引位图(64×64, 每字节高半字节=行内较左像素)
+    val posX: Int,          // 当前位置像素 x(0~63, 合成锚点帧恒为 (32,32))
+    val posY: Int           // 当前位置像素 y(0~63)
+)
+
+/**
+ * v0.10 合成结果统一载体(composeAsync 回调 result 参数): color 与 mono 恰一非空 ——
+ *   color 非空 = 16 色彩色位图(source = "staticmap"/"tile", HudService 走 #C/#c 彩色通路);
+ *   mono  非空 = 1-bit 纯折线(source = "polyline", 走既有 #G/#g 通路, MinimapEncoder 产出)。
+ */
+data class MapComposeResult(
+    val color: ColorMapResult?,
+    val mono: MinimapResult?
+)

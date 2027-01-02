@@ -185,6 +185,9 @@ class NusBleClient(private val context: Context) {
         return true
     }
 
+    /** 当前发送队列长度(v0.10: 协议 v3 彩色位图跨拍发送按"容量-队列-4"算配额) */
+    fun queuedCount(): Int = synchronized(sendQueue) { sendQueue.size }
+
     /** 把队首写出;同一时刻只允许一个 write 在飞,回调里再 pump */
     private fun pumpQueue() {
         if (writeInFlight || state != State.CONNECTED) return
