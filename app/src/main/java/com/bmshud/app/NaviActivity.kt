@@ -677,8 +677,9 @@ class NaviActivity : Activity() {
                 runOnUiThread {
                     if (gen != regeoGen) return@runOnUiThread   // 已被超时兜底接管, 丢弃
                     regeoGen++
-                    val name = if (rCode == 1000 && result != null)
+                    val name: String? = if (rCode == 1000 && result != null)
                         result.regeocodeAddress?.formatAddress?.takeIf { it.isNotBlank() }
+                    else null
                     if (name != null) {
                         adoptDest(NaviLatLng(point.latitude, point.longitude), name)
                     } else {
