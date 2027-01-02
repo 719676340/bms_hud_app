@@ -24,6 +24,7 @@ import kotlin.math.abs
  *    routePreviewSeq 变化 → 全量 #G+19~64 条 #g+#p 同 tick 连续入队;
  *    导航中位置像素变化才发 #p(≤1 条/秒);导航退出发 #R 一次;
  *    #D/#e 各 10s 节流。
+ * 6. v0.8 车速滤波(死区+零速连拍+EMA,单一咽喉点在 tick 内两路汇合处)。
  */
 class HudService : Service() {
 
@@ -34,6 +35,14 @@ class HudService : Service() {
 
         /** #D/#e 重发节流窗(PROTOCOL_V2 §4: 各 10s 节流, 数据无效不发) */
         private const val REMAIN_RESEND_MS = 10000L
+
+        // ---- v0.8 车速滤波(T5-A, 单一咽喉点在 tick 内两路汇合处) ----
+        /** raw ≤1.5 km/h 判 0(室内网络定位抖动带) */
+        private const val SPEED_DEAD_ZONE = 1.5f
+        /** 1Hz tick 下的 EMA 系数 */
+        private const val SPEED_EMA_ALPHA = 0.45f
+        /** 连续 3 tick 判 0 → 直接归零(防 EMA 慢衰减拖尾) */
+        private const val SPEED_ZERO_SNAP_TICKS = 3
 
         // ---- MainActivity 轮询展示用的共享状态 ----
         @Volatile var bleStateText: String = "未启动"
@@ -62,6 +71,12 @@ class HudService : Service() {
     private var gpsKmh = 0f
     private var lastGpsMs = 0L          // 最后一次拿到速度的时刻(停更 5s 判停车)
     private var gpsAccM = 999f          // 最后一次定位精度(米, 显示用)
+    // v0.8 滤波状态(T5-A): 导航源(NaviController.latest.speedKmh)与定位源
+    // (AmapSpeedSource 回调)两路原始值先汇合进 rawKmh, tick 内统一滤波后写 gpsKmh。
+    // 两路源头的原始值本身不修改, 既有 3s 强制刷节流位置在滤波之后(原样保留)。
+    private var rawKmh = 0f             // 滤波前原始车速(两路汇合)
+    private var spdEma = 0f             // EMA 平滑值(经首帧初始化后写 gpsKmh)
+    private var zeroRun = 0             // 死区判 0 的连续 tick 计数
 
     // ---- v0.7 地图发送状态(v2 指令, 与上方 v1 节流字段互不读写) ----
     private var lastMapSeqSent = 0L     // 最近一次实际全量发出的 routePreviewSeq(未发出不记, 断连后补发)
@@ -78,11 +93,23 @@ class HudService : Service() {
 
             // 速度源: 导航激活时用导航 SDK 回调速度(与导航同源, 最准)
             if (NaviController.latest.active) {
-                gpsKmh = NaviController.latest.speedKmh
+                rawKmh = NaviController.latest.speedKmh
                 lastGpsMs = now
             }
             // 停更 5s 视为停车(隧道/室内定位丢失时不至于卡在 25km/h)
-            if (lastGpsMs != 0L && now - lastGpsMs > 5000L) gpsKmh = 0f
+            if (lastGpsMs != 0L && now - lastGpsMs > 5000L) rawKmh = 0f
+            // v0.8 车速滤波管线(T5-A, 单一咽喉点: 两路原始值汇合后、进入节流前):
+            //   死区: raw ≤1.5 km/h 判 0(压室内网络定位抖动带);
+            //   零速连拍: dz 连续 0 达 3 tick → 直接归零(防 EMA 慢衰减拖尾);
+            //   EMA: spdEma += α·(dz − spdEma), α=0.45(1Hz tick 下时间常数约 2s);
+            //   首帧初始化: spdEma==0 且 dz>0 → 直接取 dz(起步不从 0 缓爬)。
+            //   NaviController/AmapSpeedSource 的原始值不在此修改。
+            val dz = if (rawKmh <= SPEED_DEAD_ZONE) 0f else rawKmh
+            if (dz == 0f) { zeroRun++ } else zeroRun = 0
+            spdEma = if (zeroRun >= SPEED_ZERO_SNAP_TICKS) 0f
+                     else spdEma + SPEED_EMA_ALPHA * (dz - spdEma)
+            if (spdEma == 0f && dz > 0f) spdEma = dz
+            gpsKmh = spdEma
             // 定位状态文本(主界面显示): 速度/精度/是否停更
             gpsText = if (lastGpsMs == 0L) "定位: 等待首次 Fix..."
                       else if (now - lastGpsMs > 5000L) "定位: 停更 ${((now - lastGpsMs) / 1000)}s (已归零)"
@@ -304,7 +331,8 @@ class HudService : Service() {
         gps = AmapSpeedSource(this)
         val ok = gps?.start(object : AmapSpeedSource.Callback {
             override fun onSpeedKmh(kmh: Float, accuracyM: Float) {
-                gpsKmh = kmh
+                // v0.8: 只写原始值 rawKmh, 统一滤波在 tick 咽喉点做(回调本身不动)
+                rawKmh = kmh
                 lastGpsMs = System.currentTimeMillis()
                 gpsAccM = accuracyM
             }
