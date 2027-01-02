@@ -37,6 +37,13 @@ android {
             ?: System.getenv("AMAP_KEY") ?: ""
         manifestPlaceholders["AMAP_KEY"] = amapKey
         buildConfigField("String", "AMAP_KEY", "\"$amapKey\"")
+
+        // 高德 Web 服务 KEY(v0.8 静态地图底图用, 与上面的定位 KEY 是两种类型):
+        // 读 gradle property 或环境变量, CI 由 build-apk.yml 注入 secret; 空串时
+        // MapBitmapComposer 跳过静态图级直接走瓦片降级链
+        val amapWebKey = (project.findProperty("AMAP_WEB_KEY") as String?)
+            ?: System.getenv("AMAP_WEB_KEY") ?: ""
+        buildConfigField("String", "AMAP_WEB_KEY", "\"$amapWebKey\"")
     }
 
     buildFeatures {

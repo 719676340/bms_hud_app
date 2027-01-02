@@ -24,7 +24,10 @@ import kotlin.math.abs
  *    routePreviewSeq 变化 → 全量 #G+19~64 条 #g+#p 同 tick 连续入队;
  *    导航中位置像素变化才发 #p(≤1 条/秒);导航退出发 #R 一次;
  *    #D/#e 各 10s 节流。
- * 6. v0.8 车速滤波(死区+零速连拍+EMA,单一咽喉点在 tick 内两路汇合处)。
+ * 6. v0.8 车速滤波(死区+零速连拍+EMA,单一咽喉点在 tick 内两路汇合处);
+ *    底图缩略图由 MapBitmapComposer 异步合成(静态图→瓦片→纯折线降级链),
+ *    导航中每 12s 且位移 ≥30m 触发, 产出经 pendingResult 标志下一 tick
+ *    走既有全量通路入队 —— #p 1Hz 链路与既有 seq 全量通路逻辑不动。
  */
 class HudService : Service() {
 
@@ -43,6 +46,12 @@ class HudService : Service() {
         private const val SPEED_EMA_ALPHA = 0.45f
         /** 连续 3 tick 判 0 → 直接归零(防 EMA 慢衰减拖尾) */
         private const val SPEED_ZERO_SNAP_TICKS = 3
+
+        // ---- v0.8 底图重合成节拍(T5-B/E) ----
+        /** 导航中底图重合成节拍: 每 12s(位移门另计), 底图请求 ≤每 12s 一次 */
+        private const val MAP_RECOMPOSE_MS = 12000L
+        /** 自上次合成锚点移动 ≥30m 才值得重发(静止等灯不刷底图) */
+        private const val MAP_RECOMPOSE_MOVE_M = 30f
 
         // ---- MainActivity 轮询展示用的共享状态 ----
         @Volatile var bleStateText: String = "未启动"
@@ -84,6 +93,17 @@ class HudService : Service() {
     private var lastPosSentY = -1
     private var lastRemainSentMs = 0L   // 最近一次 #D/#e 实际入队时刻(10s 节流)
     private var navWasActive = false    // 导航活性边沿检测: active→false 发 #R
+
+    // ---- v0.8 底图合成状态(T5-B/E) ----
+    // MapBitmapComposer.composeAsync 在后台线程合成(总预算 4s), 结果经 main
+    // handler 回调存入 pendingMapResult; 下一 tick 走上方全量通路入队(seq 未变也发)。
+    // pending* 与节拍字段全部只在主线程(handler/tick/回调同线程)读写, 无需锁。
+    private var pendingMapResult: MinimapResult? = null   // 非空 = 有待入队的合成位图
+    private var pendingMapSource = ""                     // 该位图来源(staticmap/tile, 日志用)
+    private var lastComposeMs = 0L                        // 上次发起合成时刻(12s 节拍)
+    private var composeAnchorLat = 0.0                    // 上次合成锚点(位移 ≥30m 门)
+    private var composeAnchorLon = 0.0
+    private var composeAnchorValid = false                // 首次合成前无锚点 → 视为满足位移门
 
     /** 1s 节拍:节流判定后经 NusBleClient 发指令。
      *  屏幕只显示 时间/车速/电量/导航 四项(用户需求 v2), 不再发行程 #t。 */
@@ -163,21 +183,34 @@ class HudService : Service() {
             val stNow = NaviController.latest
             var fullMapSentThisTick = false
 
-            // 1) 全量位图: routePreviewSeq 变化(算路成功/卡片切换/停止等, T3 交接语义:
-            //    seq++ = "选中路线集已变化, 需全量重发")且 BLE 已 CONNECTED 才发。
+            // 1) 全量位图: routePreviewSeq 变化(算路成功/卡片切换/偏航重算/停止等,
+            //    T3 交接语义: seq++ = "选中路线集已变化, 需全量重发")【或】v0.8 合成器
+            //    产出待入队(pendingMapResult 非空, 12s 底图到期), 且 BLE 已 CONNECTED。
             //    #G + 全部 #g + #p 必须同一 tick 连续入队(队列容量 128 ≥ MTU23 时 66 条,
             //    FIFO 保序 → 固件流式拼接不出乱序), 禁止拆到多个 tick。
             val seq = NaviController.routePreviewSeq
+            // v0.8 位图来源裁决: seq 变化 = 路线集已变, 在途合成位图(按旧路线合成)作废,
+            // 用 MinimapEncoder 即时编码(v0.7 语义); 仅 pending(路线未变, 底图到期)才用合成位图。
+            val seqChanged = seq != lastMapSeqSent
+            val hasPending = pendingMapResult != null
             // 注: seq 与 routeOptions 是两次 @Volatile 读, 间隙里若恰好发生新一轮发布,
             // 会出现"新路线配旧 seq"的一次全量发送; 因发布必 seq++, 下个 tick 会按新
             // seq 再发一次 —— 最坏=相邻 1s 重复全量, 固件按序覆盖, 无害, 不加锁。
-            if (seq != lastMapSeqSent && ble.state == NusBleClient.State.CONNECTED) {
+            if ((seqChanged || hasPending) && ble.state == NusBleClient.State.CONNECTED) {
                 val pts = currentSelectedPoints()
                 if (pts != null) {
                     val curLat = stNow.curLat
                     val curLon = stNow.curLon
                     val cur = if (curLat != null && curLon != null) Pair(curLat, curLon) else null
-                    val r = MinimapEncoder.encode(pts, cur)
+                    val r: MinimapResult
+                    if (seqChanged) {
+                        pendingMapResult = null   // 路线已变, 在途合成位图作废
+                        r = MinimapEncoder.encode(pts, cur)
+                    } else {
+                        r = pendingMapResult!!
+                        pendingMapResult = null
+                        Log.i(TAG, "[MAP] 底图合成位图入队: source=$pendingMapSource")
+                    }
                     ble.sendLine(HudProtocol.toMapHeaderLine(HudProtocol.MAP_W, HudProtocol.MAP_H))
                     val chunk = HudProtocol.mapChunkSize(ble.effectiveMtu)
                     var pieces = 0
@@ -229,6 +262,10 @@ class HudService : Service() {
             // 3) 导航退出(active→false 边沿, 覆盖 stop 与导航结束)→ 发 #R 清固件缩略图一次。
             //    发送失败(BLE 未连)保留边沿状态, 之后每 tick 重试, 入队成功一次即清。
             if (navWasActive && !stNow.active) {
+                // v0.8: 退出导航即作废在途合成位图并复位节拍/锚点(下次导航首个 12s 节拍重合成)
+                pendingMapResult = null
+                lastComposeMs = 0L
+                composeAnchorValid = false
                 if (ble.sendLine(HudProtocol.toMapClearLine())) {
                     navWasActive = false
                     lastPosSentX = -1
@@ -257,6 +294,43 @@ class HudService : Service() {
                     if (anySent) {
                         lastRemainSentMs = now
                         Log.i(TAG, "[MAP] #D/#e 入队: remainM=$remainM remainSec=$remainSec")
+                    }
+                }
+            }
+
+            // 5) v0.8 底图重合成触发(T5-B/E): 导航中每 12s 且自上次合成位置移动 ≥30m
+            //    才发起(isBusy 防对在途合成重复计时); 合成在后台线程(总预算 4s),
+            //    产出经 pendingMapResult 下一 tick 走上方全量通路入队。
+            //    #p 1Hz 链路完全不动; 底图请求 ≤每 12s 一次; 偏航重算走 ② 的 seq++ 即时刷新。
+            if (stNow.active && now - lastComposeMs >= MAP_RECOMPOSE_MS &&
+                !MapBitmapComposer.isBusy()
+            ) {
+                val cLat = stNow.curLat
+                val cLon = stNow.curLon
+                if (cLat != null && cLon != null) {
+                    val movedM = if (composeAnchorValid) {
+                        val d = FloatArray(1)
+                        android.location.Location.distanceBetween(
+                            composeAnchorLat, composeAnchorLon, cLat, cLon, d
+                        )
+                        d[0]
+                    } else {
+                        Float.MAX_VALUE   // 首次合成无锚点: 直接满足位移门
+                    }
+                    if (movedM >= MAP_RECOMPOSE_MOVE_M) {
+                        val pts = currentSelectedPoints()
+                        if (pts != null) {
+                            lastComposeMs = now
+                            composeAnchorLat = cLat
+                            composeAnchorLon = cLon
+                            composeAnchorValid = true
+                            Log.i(TAG, "[MAP] 发起底图合成: 12s节拍 自锚点位移=%.0fm".format(movedM))
+                            MapBitmapComposer.composeAsync(pts, Pair(cLat, cLon)) { r, src ->
+                                pendingMapResult = r
+                                pendingMapSource = src
+                                Log.i(TAG, "[MAP] 底图合成回调 source=$src, 下一 tick 全量入队")
+                            }
+                        }
                     }
                 }
             }

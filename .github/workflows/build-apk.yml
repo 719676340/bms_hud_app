@@ -35,6 +35,7 @@ jobs:
       - name: Build debug APK
         env:
           AMAP_KEY: ${{ secrets.AMAP_KEY }}   # 高德定位 KEY(仓库 Settings -> Secrets -> Actions 添加)
+          AMAP_WEB_KEY: ${{ secrets.AMAP_WEB_KEY }}   # 高德 Web 服务 KEY(v0.8 静态图底图)
         run: gradle assembleDebug --no-daemon --stacktrace
 
       - name: Rename APK
