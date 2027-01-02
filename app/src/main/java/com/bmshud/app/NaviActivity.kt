@@ -75,6 +75,17 @@ import com.amap.api.services.help.Tip
  * selectRoute 统一入口(写 selectedRouteIndex + seq++ + 描边切换 + 折线逐引用
  * remove 重建, 禁 aMap.clear)。路线集变化才重建卡片, 仅切换选中只换描边(保滚动位置)。
  * [开始导航]/[停止导航] 按钮行原样保留在卡片下方。
+ *
+ * v0.9 导航页产品化重做(对标小牛投屏导航, T7): 单页三态状态机, 500ms 轮询 +
+ * 事件驱动统一走 setState(s) 收口全部浮层显隐(禁止散落 if):
+ *   HOME       —— 无预览且未导航: 搜索卡 + 历史目的地列表 + "长按地图选目的地"提示行;
+ *   PREVIEW    —— 算路已发布: 横滑卡片带 + 开始/停止按钮行, 顶部搜索卡折叠为
+ *                 "改目的地"chip(点击 NaviController.stop() 清预览回 HOME,
+ *                 形成"选错重选"闭环);
+ *   NAVIGATING —— latest.active: 底部指引面板(只读 NaviController.latest)
+ *                 替换卡片带, 停止按钮保留。
+ * 数据层零改动; UI 只读 latest/routeOptions, 仅按既有约定写
+ * selectedRouteIndex/routePreviewSeq(selectRoute)。
  */
 class NaviActivity : Activity() {
 
@@ -83,10 +94,32 @@ class NaviActivity : Activity() {
     private lateinit var startBtn: Button
     private lateinit var stopBtn: Button
     private lateinit var listView: ListView
+    private lateinit var recentList: ListView                   // v0.9 历史目的地列表(HOME 态)
+    private lateinit var searchRow: android.widget.LinearLayout // 搜索卡(HOME 态显示)
+    private lateinit var changeDestChip: TextView               // "改目的地"chip(PREVIEW 态)
+    private lateinit var hintRow: TextView                      // "长按地图选目的地"提示行(HOME 态)
+    private lateinit var bottomOverlay: android.widget.LinearLayout // 底部卡片带+按钮容器
+    private lateinit var guidePanel: android.widget.LinearLayout    // 导航态指引面板(NAVIGATING)
+    private lateinit var guideTurnTv: TextView                      // 面板左: 转向字形
+    private lateinit var guideDistTv: TextView                      // 面板中上: 距离大字
+    private lateinit var guideRemainTv: TextView                    // 面板中下: 剩余距离/时间
+    private lateinit var guideStopBtn: Button                       // 面板右: 停止导航按钮
     private lateinit var mapView: MapView
     private lateinit var cardBox: android.widget.LinearLayout   // 卡片区竖排容器
     private lateinit var routeStrip: HorizontalScrollView       // v0.8 横滑卡片带
     private var aMap: AMap? = null
+
+    // ---------------- v0.9 三态状态机(T7-A) ----------------
+
+    /** 页面当前态(HOME/PREVIEW/NAVIGATING), 只在 setState 里变更 */
+    private var state = STATE_HOME
+
+    /** 由 NaviController 数据推导当前态: 导航优先, 其次预览, 兜底 HOME */
+    private fun deriveState(): Int = when {
+        NaviController.isNavigating() -> STATE_NAVIGATING
+        NaviController.routeOptions.isNotEmpty() -> STATE_PREVIEW
+        else -> STATE_HOME
+    }
 
     // ---------------- v0.8 横滑卡片状态(T5-C) ----------------
 
@@ -135,20 +168,24 @@ class NaviActivity : Activity() {
     /** 上次渲染过的路线集引用(引用不变=仅切换选中, 不重置相机, 避免镜头跳动) */
     private var renderedRef: List<NaviController.RouteOption>? = null
 
-    // ---------------- 预览轮询(纯代码实现, 500ms 看 routePreviewSeq/导航态) ----------------
+    // ---------------- 预览轮询(纯代码实现, 500ms 按态分发: 状态机推导/预览刷新/指引面板) ----------------
 
     private var seenPreviewSeq = -1L   // 轮询已处理的 routePreviewSeq
-    private var lastNavUi = false      // 轮询上次看到的导航态(开始/停止导航也要刷 UI)
 
     private val previewPoll = object : Runnable {
         override fun run() {
             val seq = NaviController.routePreviewSeq
-            val navigating = NaviController.isNavigating()
-            val seqChanged = seq != seenPreviewSeq
-            if (seqChanged || navigating != lastNavUi) {
+            val s = deriveState()
+            if (s != state) {
+                setState(s)   // 三态显隐统一收口(唯一入口, 禁止散落 if)
+            }
+            if (s == STATE_NAVIGATING) {
+                // 导航态: 指引面板只读 latest, 轮询周期 500ms, 数据本身 1Hz 更新
+                updateGuidePanel()
+            } else if (seq != seenPreviewSeq) {
+                // 非导航态: seq 变化(算路发布/停止清空)才重算预览 UI
                 seenPreviewSeq = seq
-                lastNavUi = navigating
-                syncPreviewUi(seqChanged)
+                syncPreviewUi(true)
             }
             uiHandler.postDelayed(this, POLL_MS)
         }
@@ -197,11 +234,31 @@ class NaviActivity : Activity() {
             android.widget.FrameLayout.LayoutParams.MATCH_PARENT))
 
         // 第 2 层(顶): 搜索框(白底圆角悬浮卡片, 内边距放大便于点按) + 候选浮层
+        // v0.9: PREVIEW 态搜索卡折叠为"改目的地"chip, HOME 态多一张历史目的地列表
         val topOverlay = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             setPadding(pad, pad, pad, 0)
         }
-        val searchRow = android.widget.LinearLayout(this).apply {
+
+        // "改目的地"chip(PREVIEW 态): 白底圆角悬浮小卡, 点击 stop() 清预览回 HOME
+        changeDestChip = TextView(this).apply {
+            text = "改目的地"
+            textSize = 16f
+            setTextColor(COLOR_CARD_FG)
+            gravity = android.view.Gravity.CENTER
+            minHeight = (48 * density).toInt()   // 触摸目标 ≥48dp(T7-E)
+            setPadding((16 * density).toInt(), 0, (16 * density).toInt(), 0)
+            background = GradientDrawable().apply {
+                cornerRadius = 12 * density
+                setColor(0xFFFFFFFF.toInt())
+            }
+            visibility = View.GONE
+        }
+        topOverlay.addView(changeDestChip, android.widget.LinearLayout.LayoutParams(
+            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        searchRow = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.HORIZONTAL
             background = GradientDrawable().apply {
                 cornerRadius = 12 * density          // 圆角"悬浮卡片"观感
@@ -232,13 +289,51 @@ class NaviActivity : Activity() {
             android.widget.LinearLayout.LayoutParams.WRAP_CONTENT).apply {
             topMargin = (4 * density).toInt()   // 与搜索框留一道缝, 观感为两张卡片
         })
+
+        // v0.9 历史目的地列表(HOME 态, 输入框为空且有历史时显示): 白底圆角卡,
+        // 与候选浮层同一张 ListView 观感; 显隐由 renderRecentList 按态+输入框状态决定
+        recentList = ListView(this).apply {
+            visibility = View.GONE
+            background = GradientDrawable().apply {
+                cornerRadius = 12 * density
+                setColor(0xFFFFFFFF.toInt())
+            }
+        }
+        topOverlay.addView(recentList, android.widget.LinearLayout.LayoutParams(
+            android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = (4 * density).toInt()
+        })
+
+        // "长按地图选目的地"提示行(HOME 态): 半透明深色小 chip 悬浮在屏幕底部
+        hintRow = TextView(this).apply {
+            text = "长按地图选目的地"
+            textSize = 14f
+            setTextColor(0xFFFFFFFF.toInt())
+            gravity = android.view.Gravity.CENTER
+            minHeight = (48 * density).toInt()
+            setPadding((16 * density).toInt(), 0, (16 * density).toInt(), 0)
+            background = GradientDrawable().apply {
+                cornerRadius = 12 * density
+                setColor(0xB3222222.toInt())
+            }
+            visibility = View.GONE
+        }
+        root.addView(hintRow, android.widget.FrameLayout.LayoutParams(
+            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+            android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+            android.view.Gravity.BOTTOM or android.view.Gravity.CENTER_HORIZONTAL).apply {
+            setMargins(0, 0, 0, (16 * density).toInt())   // 屏缘留 16dp(T7-E)
+        })
+
         root.addView(topOverlay, android.widget.FrameLayout.LayoutParams(
             android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
             android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
             android.view.Gravity.TOP))
 
         // 第 3 层(底): 半透明深色底容器悬浮在地图下部, 装路线卡片 + 导航按钮
-        val bottomOverlay = android.widget.LinearLayout(this).apply {
+        // (PREVIEW 态显示; NAVIGATING 态由指引面板替换)
+        bottomOverlay = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.VERTICAL
             background = GradientDrawable().apply {
                 cornerRadius = 12 * density
@@ -297,6 +392,72 @@ class NaviActivity : Activity() {
             setMargins(pad, 0, pad, (8 * density).toInt())   // 四周留缝, 悬浮卡片观感
         })
 
+        // v0.9 导航态指引面板(T7-D, NAVIGATING 态替换卡片带): 半透明深色 120dp 高,
+        // 布局 = 左:48sp 转向字形 | 中:距离大字(上)+剩余(下) | 右:停止导航按钮。
+        // 数据只读 NaviController.latest(1Hz 轮询刷新), 零数据层改动。
+        // 注: 手机端展示要素仅转向/距离/剩余(数据层无路名/车道/红绿灯字段),
+        // 出行方式等属于未来数据层工单范围。
+        guidePanel = android.widget.LinearLayout(this).apply {
+            orientation = android.widget.LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                cornerRadius = 12 * density
+                setColor(0xB3222222.toInt())   // 深色半透明, 与底部容器同一色值体系
+            }
+            val p = (12 * density).toInt()
+            setPadding(p, p, p, p)
+            // 左: 大号转向字形(turnCode L/R/F 映射, N 显示空心"◇")
+            guideTurnTv = TextView(this@NaviActivity).apply {
+                textSize = 48f
+                setTextColor(COLOR_GUIDE_FG)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = android.view.Gravity.CENTER
+                minWidth = (56 * density).toInt()
+            }
+            addView(guideTurnTv, android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT))
+            // 中: 距离大字(上) + 剩余(下), 占满中间
+            val midBox = android.widget.LinearLayout(this@NaviActivity).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+            }
+            guideDistTv = TextView(this@NaviActivity).apply {
+                textSize = 28f
+                setTextColor(COLOR_GUIDE_FG)
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            guideRemainTv = TextView(this@NaviActivity).apply {
+                textSize = 14f
+                setTextColor(COLOR_GUIDE_SUB)
+            }
+            midBox.addView(guideDistTv)
+            midBox.addView(guideRemainTv)
+            addView(midBox, android.widget.LinearLayout.LayoutParams(0,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = (16 * density).toInt()
+            })
+            // 右: 停止导航按钮(与预览态停止按钮同一动作; 单实例 View 无法同时挂两个
+            // 父容器, 故面板内为独立按钮, 行为与 NaviController.stop() 链路一致)
+            guideStopBtn = Button(this@NaviActivity).apply {
+                text = "停止导航"
+                minHeight = (48 * density).toInt()   // 触摸目标 ≥48dp(T7-E)
+            }
+            guideStopBtn.setOnClickListener {
+                NaviController.stop()
+                Toast.makeText(this@NaviActivity, "已停止", Toast.LENGTH_SHORT).show()
+            }
+            addView(guideStopBtn, android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT))
+            visibility = View.GONE
+        }
+        root.addView(guidePanel, android.widget.FrameLayout.LayoutParams(
+            android.widget.FrameLayout.LayoutParams.MATCH_PARENT,
+            (120 * density).toInt(),   // 高约 120dp(工单 T7-D)
+            android.view.Gravity.BOTTOM).apply {
+            setMargins(pad, 0, pad, (8 * density).toInt())
+        })
+
         setContentView(root)
 
         // MapView 生命周期回调(转发全套, onCreate 必须带 savedInstanceState)
@@ -321,6 +482,7 @@ class NaviActivity : Activity() {
                     tips = emptyList()
                     mode = MODE_TIPS
                     renderList(emptyList())
+                    renderRecentList()   // 清空输入 -> 历史列表回归显示(HOME 态)
                     return
                 }
                 uiHandler.postDelayed(tipRunnable, DEBOUNCE_MS)
@@ -352,10 +514,99 @@ class NaviActivity : Activity() {
             Toast.makeText(this, "已停止", Toast.LENGTH_SHORT).show()
         }
 
-        // 启动预览轮询: 算路发布/卡片切换/导航态变化都靠它驱动 UI(见 previewPoll)
+        // "改目的地"chip(PREVIEW 态): stop() 会清预览数据并 seq++(回 HOME 的数据面),
+        // UI 面由轮询推导状态后 setState(HOME) 收口 —— 形成"选错重选"闭环(T7-A)
+        changeDestChip.setOnClickListener {
+            NaviController.stop()
+            Toast.makeText(this, "已清除预览, 请重新选目的地", Toast.LENGTH_SHORT).show()
+        }
+
+        // 启动预览轮询: 状态机推导/预览刷新/指引面板都靠它驱动(见 previewPoll)
         seenPreviewSeq = NaviController.routePreviewSeq
-        lastNavUi = NaviController.isNavigating()
+        state = deriveState()   // 冷启动即处于导航中(后台恢复)也能落到正确态
+        setState(state)
         uiHandler.post(previewPoll)
+    }
+
+    // ---------------- 三态状态机(T7-A): 显隐统一收口 ----------------
+
+    /**
+     * 三态显隐唯一收口: 各浮层 visibility 与可用性全部在这里切, 禁止散落 if。
+     *   HOME       搜索卡 + (输入框空且有历史的)历史列表 + 长按提示行;
+     *              底部卡片带/指引面板全收。
+     *   PREVIEW    顶部折叠为"改目的地"chip; 底部卡片带+开始/停止按钮行;
+     *              卡片/折线内容由 syncPreviewUi 按 seq 刷新(本函数只管显隐)。
+     *   NAVIGATING 顶部全收; 指引面板显示, 卡片带收起; 预览折线清场(只留蓝点)。
+     */
+    private fun setState(s: Int) {
+        state = s
+        // 顶部: HOME=搜索卡, PREVIEW=改目的地 chip, NAVIGATING=无
+        searchRow.visibility = if (s == STATE_HOME) View.VISIBLE else View.GONE
+        changeDestChip.visibility = if (s == STATE_PREVIEW) View.VISIBLE else View.GONE
+        // 历史目的地列表: 仅 HOME 态参与显隐(具体由 renderRecentList 按输入框/历史决定)
+        if (s == STATE_HOME) {
+            renderRecentList()
+        } else {
+            recentList.visibility = View.GONE
+        }
+        // 提示行: 仅 HOME 态
+        hintRow.visibility = if (s == STATE_HOME) View.VISIBLE else View.GONE
+        // 底部: PREVIEW=卡片带+按钮行, NAVIGATING=指引面板, HOME=全收
+        bottomOverlay.visibility = if (s == STATE_PREVIEW) View.VISIBLE else View.GONE
+        guidePanel.visibility = if (s == STATE_NAVIGATING) View.VISIBLE else View.GONE
+        // 进 NAVIGATING/HOME 时清预览残场(折线逐引用 remove, 禁 aMap.clear)
+        if (s != STATE_PREVIEW) {
+            clearPreviewLines()
+            renderedRef = null
+            renderedCardsRef = null
+        }
+        if (s != STATE_PREVIEW) startBtn.isEnabled = false
+        if (s == STATE_NAVIGATING) {
+            updateGuidePanel()   // 面板立即可见即刷新一次, 不等下个轮询拍
+        }
+    }
+
+    // ---------------- 导航态指引面板(T7-D): 只读 latest, 1Hz 轮询驱动刷新 ----------------
+
+    /**
+     * 指引面板刷新: 数据只读 NaviController.latest(500ms 轮询调用, 数据本身
+     * 1Hz 来自 onNaviInfoUpdate), 零数据层改动:
+     *   左  转向字形: L->◀ / R->▶ / F->▲ / 其他(含 N)->◇(空心);
+     *   中上 距离大字: distM<1000 显示"350m", 否则"1.2km"; <100m 变红, 否则白;
+     *        null(未知)显示"--";
+     *   中下 剩余: "剩余 x.x km · xx min", pathRemainM/pathRemainSec 任一为 null
+     *        时整行省略(隐藏);
+     *   右  停止按钮为常驻视图, 无需刷新。
+     */
+    private fun updateGuidePanel() {
+        val s = NaviController.latest
+        guideTurnTv.text = when (s.turnCode) {
+            "L" -> "◀"
+            "R" -> "▶"
+            "F" -> "▲"
+            else -> "◇"
+        }
+        val d = s.distM
+        if (d == null) {
+            guideDistTv.text = "--"
+            guideDistTv.setTextColor(COLOR_GUIDE_FG)
+        } else {
+            guideDistTv.text = if (d < 1000) "${d}m"
+            else String.format(java.util.Locale.US, "%.1fkm", d / 1000.0)
+            // 临近转向(<100m)红色警示, 其余白色(T7-D)
+            guideDistTv.setTextColor(if (d < 100) COLOR_GUIDE_WARN else COLOR_GUIDE_FG)
+        }
+        val rm = s.pathRemainM
+        val rs = s.pathRemainSec
+        if (rm == null || rs == null) {
+            // 剩余字段未知(骑行模式字段有效性待验, 负值已由数据层归 null): 整行省略
+            guideRemainTv.visibility = View.INVISIBLE
+        } else {
+            guideRemainTv.text = "剩余 %.1f km · %d min".format(
+                java.util.Locale.US, rm / 1000.0, rs / 60
+            )
+            guideRemainTv.visibility = View.VISIBLE
+        }
     }
 
     // ---------------- 地图 ----------------
@@ -376,7 +627,79 @@ class NaviActivity : Activity() {
         map.setOnMyLocationChangeListener { loc ->
             if (loc != null) myLoc = loc
         }
+        // v0.9 地图长按选点(T7-C): HOME 态任意处长按 -> 反地理编码取名 -> adoptDest
+        // 进预览。长按与提词浮层互不干扰: 浮层只在输入非空时出现, 长按选点走地图层
+        map.setOnMapLongClickListener { point ->
+            startRegeocode(point)
+        }
         aMap = map
+    }
+
+    // ---------------- 地图长按选点(T7-C): 反地理编码取名 ----------------
+
+    /** 反查代际计数: 超时兜底与 SDK 回调只允许一个 adoptDest(后来者按代际丢弃) */
+    @Volatile private var regeoGen = 0
+
+    /**
+     * 长按选点入口: toast"识别中…" + 异步反地理编码(services 库已内嵌, 零新依赖)。
+     * RegeocodeQuery(LatLonPoint, 50f, GeocodeSearch.AMAP) 按官方签名:
+     * 50f = 搜索半径(米); 回调 rCode==1000 取 formatAddress, 失败/3s 超时
+     * 取兜底名"地图选点", 均走 adoptDest 落 marker 进 PREVIEW。
+     */
+    private fun startRegeocode(point: LatLng) {
+        Toast.makeText(this, "识别中…", Toast.LENGTH_SHORT).show()
+        val gen = ++regeoGen
+        // 3s 超时兜底: SDK 无请求超时回调, 用主线程定时器兜底, 命中即代际+1 封死回调
+        uiHandler.postDelayed({
+            if (gen == regeoGen) {
+                regeoGen++
+                adoptDest(NaviLatLng(point.latitude, point.longitude), "地图选点")
+            }
+        }, REGEO_TIMEOUT_MS)
+        try {
+            com.amap.api.services.core.ServiceSettings.updatePrivacyShow(this, true, true)
+            com.amap.api.services.core.ServiceSettings.updatePrivacyAgree(this, true)
+        } catch (e: Exception) {
+            Log.w(TAG, "反查隐私接口: ${e.message}")
+        }
+        val search = try {
+            com.amap.api.services.geocoder.GeocodeSearch(this)
+        } catch (e: Exception) {
+            Log.w(TAG, "反查初始化失败: ${e.message}")
+            return   // 超时兜底会接管, 此处不再重复 adoptDest
+        }
+        search.setOnGeocodeSearchListener(object :
+            com.amap.api.services.geocoder.GeocodeSearch.OnGeocodeSearchListener {
+            override fun onRegeocodeSearched(
+                result: com.amap.api.services.geocoder.RegeocodeResult?,
+                rCode: Int
+            ) {
+                runOnUiThread {
+                    if (gen != regeoGen) return@runOnUiThread   // 已被超时兜底接管, 丢弃
+                    regeoGen++
+                    val name: String? = if (rCode == 1000 && result != null)
+                        result.regeocodeAddress?.formatAddress?.takeIf { it.isNotBlank() }
+                    else null
+                    if (name != null) {
+                        adoptDest(NaviLatLng(point.latitude, point.longitude), name)
+                    } else {
+                        // 失败(rCode!=1000/空结果)不崩, 取兜底名继续进预览
+                        adoptDest(NaviLatLng(point.latitude, point.longitude), "地图选点")
+                    }
+                }
+            }
+
+            override fun onGeocodeSearched(
+                result: com.amap.api.services.geocoder.GeocodeResult?,
+                rCode: Int
+            ) { /* 正向地理编码不用 */ }
+        })
+        val query = com.amap.api.services.geocoder.RegeocodeQuery(
+            com.amap.api.services.core.LatLonPoint(point.latitude, point.longitude),
+            50f,   // 搜索半径(米), 官方 demo 同值
+            com.amap.api.services.geocoder.GeocodeSearch.AMAP
+        )
+        search.getFromLocationAsyn(query)
     }
 
     // ---------------- 提词(Inputtips) ----------------
@@ -520,14 +843,17 @@ class NaviActivity : Activity() {
     /** 确定目的地: 落 marker + 镜头对准 + 记坐标, 并发起算路预览(不再自动导航) */
     private fun adoptDest(ll: NaviLatLng, title: String) {
         selected = ll
-        // "点选即消失": 目的地已定, 收起候选浮层(直接点提词/兜底 POI 两条链路都汇到这)
+        // "点选即消失": 目的地已定, 收起候选浮层与历史列表(各选点链路都汇到这)
         listView.visibility = View.GONE
+        recentList.visibility = View.GONE
         val map = aMap ?: return
         // 旧 marker 逐引用 remove(禁 aMap.clear: 会连预览折线一起清掉)后加新的
         destMarker?.remove()
         val pos = LatLng(ll.latitude, ll.longitude)
         destMarker = map.addMarker(MarkerOptions().position(pos).title(title))
         map.moveCamera(CameraUpdateFactory.newLatLngZoom(pos, 15f))
+        // v0.9 历史目的地写点(T7-B): 选点即记, 不等算路结果; 仅本机存储无云端同步
+        RecentDestStore.save(this, title, ll.latitude, ll.longitude)
         Toast.makeText(this, "已选: $title", Toast.LENGTH_SHORT).show()
         // 旧预览 UI 先撤下(折线逐引用 remove, 卡片收起), 等新预览发布再画
         clearPreviewLines()
@@ -754,6 +1080,54 @@ class NaviActivity : Activity() {
         }
     }
 
+    // ---------------- 历史目的地(T7-B): HOME 态读点 + 列表渲染 ----------------
+
+    /**
+     * 历史目的地列表(HOME 态): 输入框为空且有历史时显示, 覆盖在地图上层;
+     * 列表项两行(名称 / 坐标+时间), 尾部固定一项"清除历史"。
+     * 点击数据项 -> adoptDest(NaviLatLng, name) 直接进预览 —— "冷启动到开始导航
+     * = 2 次点击"的主链路; 点击清除项 -> 清 SharedPreferences 并刷新。
+     */
+    private fun renderRecentList() {
+        // 只在 HOME 态且输入框为空时出现(输入中让位给候选浮层, 天然互不干扰)
+        if (state != STATE_HOME || kwEdit.text.toString().trim().isNotEmpty()) {
+            recentList.visibility = View.GONE
+            return
+        }
+        val history = RecentDestStore.load(this)
+        if (history.isEmpty()) {
+            recentList.visibility = View.GONE
+            return
+        }
+        val fmt = java.text.SimpleDateFormat("MM-dd HH:mm", java.util.Locale.US)
+        // 行数据: 数据项两行文本 + 尾部"清除历史"项(用 t1=t2="" 的空坐标行区分)
+        val rows = history.map { d ->
+            mapOf(
+                "t1" to d.name,
+                "t2" to String.format(
+                    java.util.Locale.US, "%.4f, %.4f · %s",
+                    d.lat, d.lon, if (d.ts > 0) fmt.format(java.util.Date(d.ts)) else ""
+                )
+            )
+        } + mapOf("t1" to "清除历史", "t2" to "")
+        recentList.adapter = SimpleAdapter(
+            this, rows, android.R.layout.simple_list_item_2,
+            arrayOf("t1", "t2"), intArrayOf(android.R.id.text1, android.R.id.text2)
+        )
+        recentList.setOnItemClickListener { _, _, pos, _ ->
+            if (pos >= history.size) {
+                // 尾部"清除历史"项: 清 SharedPreferences 并刷新(收起)
+                RecentDestStore.clear(this)
+                renderRecentList()
+                Toast.makeText(this, "已清除历史目的地", Toast.LENGTH_SHORT).show()
+            } else if (pos < history.size) {
+                val d = history[pos]
+                adoptDest(NaviLatLng(d.lat, d.lon), d.name)
+            }
+        }
+        recentList.visibility = View.VISIBLE
+    }
+
     /**
      * 统一渲染候选浮层(v0.7.1 起不再常驻占屏): 有内容 -> 挂 adapter 显示;
      * 空内容 -> 直接收起(旧版这里会塞一行"无结果"占位, 浮层方案下改为整层隐藏,
@@ -802,6 +1176,12 @@ class NaviActivity : Activity() {
         private const val MODE_POI = 1         // ListView 当前显示关键字 POI 结果
         private const val POLL_MS = 500L       // 预览态轮询周期(routePreviewSeq/导航态)
         private const val SCROLL_SETTLE_MS = 120L   // 横滑"静止"去抖窗(事件停 120ms 结算吸附)
+        private const val REGEO_TIMEOUT_MS = 3000L  // 长按反地理编码超时兜底窗(T7-C)
+
+        // v0.9 三态状态机(T7-A): 与 deriveState() 的推导规则一一对应
+        private const val STATE_HOME = 0        // 无预览且未导航
+        private const val STATE_PREVIEW = 1     // 算路已发布且未导航
+        private const val STATE_NAVIGATING = 2  // latest.active
 
         // 预览配色(ARGB; toInt() 不能进 const val, 用普通 val)
         private val COLOR_LINE_BLUE = 0xFF0091FF.toInt()   // 选中路线(高德蓝)
@@ -810,5 +1190,10 @@ class NaviActivity : Activity() {
         private val COLOR_CARD_NORM_BG = 0xFFEFEFEF.toInt()  // 卡片未选: 灰底
         private val COLOR_CARD_STROKE = 0xFF00BCD4.toInt()   // 卡片选中描边: 青色(2dp)
         private val COLOR_CARD_FG = 0xFF222222.toInt()       // 卡片文字(两态同色, 靠底色/描边区分)
+
+        // 指引面板配色(T7-D): 深色底上白字为主, <100m 警示红, 副行灰(同一色值体系内)
+        private val COLOR_GUIDE_FG = 0xFFFFFFFF.toInt()      // 转向字形/距离大字: 白
+        private val COLOR_GUIDE_SUB = 0xFFAAAAAA.toInt()     // 剩余副行: 灰
+        private val COLOR_GUIDE_WARN = 0xFFFF4444.toInt()    // 距离<100m 临近转向警示红(工单指定)
     }
 }

@@ -22,8 +22,8 @@ android {
         applicationId = "com.bmshud.app"
         minSdk = 28
         targetSdk = 34
-        versionCode = 9
-        versionName = "0.8.0"
+        versionCode = 10
+        versionName = "0.9.0"
 
         // 只打包 arm64 库: 真机全是 arm64(小米15), 砍掉 v7a/x86 可省约 1/3 体积
         // (APK 140MB 主要是高德地图引擎的 .so, 模拟器/x86 设备用不到)
