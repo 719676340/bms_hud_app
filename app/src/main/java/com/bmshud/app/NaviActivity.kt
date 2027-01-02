@@ -541,7 +541,78 @@ class NaviActivity : Activity() {
         map.setOnMyLocationChangeListener { loc ->
             if (loc != null) myLoc = loc
         }
+        // v0.9 地图长按选点(T7-C): HOME 态任意处长按 -> 反地理编码取名 -> adoptDest
+        // 进预览。长按与提词浮层互不干扰: 浮层只在输入非空时出现, 长按选点走地图层
+        map.setOnMapLongClickListener { point ->
+            startRegeocode(point)
+        }
         aMap = map
+    }
+
+    // ---------------- 地图长按选点(T7-C): 反地理编码取名 ----------------
+
+    /** 反查代际计数: 超时兜底与 SDK 回调只允许一个 adoptDest(后来者按代际丢弃) */
+    @Volatile private var regeoGen = 0
+
+    /**
+     * 长按选点入口: toast"识别中…" + 异步反地理编码(services 库已内嵌, 零新依赖)。
+     * RegeocodeQuery(LatLonPoint, 50f, GeocodeSearch.AMAP) 按官方签名:
+     * 50f = 搜索半径(米); 回调 rCode==1000 取 formatAddress, 失败/3s 超时
+     * 取兜底名"地图选点", 均走 adoptDest 落 marker 进 PREVIEW。
+     */
+    private fun startRegeocode(point: LatLng) {
+        Toast.makeText(this, "识别中…", Toast.LENGTH_SHORT).show()
+        val gen = ++regeoGen
+        // 3s 超时兜底: SDK 无请求超时回调, 用主线程定时器兜底, 命中即代际+1 封死回调
+        uiHandler.postDelayed({
+            if (gen == regeoGen) {
+                regeoGen++
+                adoptDest(NaviLatLng(point.latitude, point.longitude), "地图选点")
+            }
+        }, REGEO_TIMEOUT_MS)
+        try {
+            com.amap.api.services.core.ServiceSettings.updatePrivacyShow(this, true, true)
+            com.amap.api.services.core.ServiceSettings.updatePrivacyAgree(this, true)
+        } catch (e: Exception) {
+            Log.w(TAG, "反查隐私接口: ${e.message}")
+        }
+        val search = try {
+            com.amap.api.services.geocoder.GeocodeSearch(this)
+        } catch (e: Exception) {
+            Log.w(TAG, "反查初始化失败: ${e.message}")
+            return   // 超时兜底会接管, 此处不再重复 adoptDest
+        }
+        search.setOnGeocodeSearchListener(object :
+            com.amap.api.services.geocoder.GeocodeSearch.OnGeocodeSearchListener {
+            override fun onRegeocodeSearched(
+                result: com.amap.api.services.geocoder.RegeocodeResult?,
+                rCode: Int
+            ) {
+                runOnUiThread {
+                    if (gen != regeoGen) return@runOnUiThread   // 已被超时兜底接管, 丢弃
+                    regeoGen++
+                    val name = if (rCode == 1000 && result != null)
+                        result.regeocodeAddress?.formatAddress?.takeIf { it.isNotBlank() }
+                    if (name != null) {
+                        adoptDest(NaviLatLng(point.latitude, point.longitude), name)
+                    } else {
+                        // 失败(rCode!=1000/空结果)不崩, 取兜底名继续进预览
+                        adoptDest(NaviLatLng(point.latitude, point.longitude), "地图选点")
+                    }
+                }
+            }
+
+            override fun onGeocodeSearched(
+                result: com.amap.api.services.geocoder.GeocodeResult?,
+                rCode: Int
+            ) { /* 正向地理编码不用 */ }
+        })
+        val query = com.amap.api.services.geocoder.RegeocodeQuery(
+            com.amap.api.services.core.LatLonPoint(point.latitude, point.longitude),
+            50f,   // 搜索半径(米), 官方 demo 同值
+            com.amap.api.services.geocoder.GeocodeSearch.AMAP
+        )
+        search.getFromLocationAsyn(query)
     }
 
     // ---------------- 提词(Inputtips) ----------------
@@ -1018,6 +1089,7 @@ class NaviActivity : Activity() {
         private const val MODE_POI = 1         // ListView 当前显示关键字 POI 结果
         private const val POLL_MS = 500L       // 预览态轮询周期(routePreviewSeq/导航态)
         private const val SCROLL_SETTLE_MS = 120L   // 横滑"静止"去抖窗(事件停 120ms 结算吸附)
+        private const val REGEO_TIMEOUT_MS = 3000L  // 长按反地理编码超时兜底窗(T7-C)
 
         // v0.9 三态状态机(T7-A): 与 deriveState() 的推导规则一一对应
         private const val STATE_HOME = 0        // 无预览且未导航
