@@ -35,15 +35,18 @@ import kotlin.math.tan
  * 单飞(inFlight): 上一张未完成时跳过本轮。总耗时上限 4s: 每个请求的
  * connect/read 超时 = min(2s, 距总 deadline 剩余), 预算耗尽立即放弃并降级。
  *
- * 缩放与瓦片数学(A 节写死公式):
- *   m/px_src = TARGET_M/64*4 = 31.25(瓦片级源窗 256px)
- *   z = round(log2(156543.03392·cos(lat)/31.25)), 钳 10..13
- *   世界像素(slippy): px=(lon+180)/360·256·2^z; py=(1−ln(tan(φ)+sec(φ))/π)/2·256·2^z
- *   静态图 zoom = 上式 z + 2(size=128*128, 2× 盒式降采样回 64px)
- *   注(存疑备查): 工单"64px 覆盖 500m"与"m/px_src=31.25"在 S=4 降采样下维度
- *   不自洽(31.25 实为输出米/像素×4, 对应实际视野约 8km)。本实现按定稿公式
- *   原样落地, 路线投影与各级底图【实际】米/像素严格同比例, 保证路网对齐;
- *   若 P4 裁决改按 500m 视野, 仅需改 [M_PER_PX_SRC] 一个常量(31.25 → 1.953125)。
+ * 缩放与瓦片数学(A 节公式, 按【T5 校正单裁决 1】修正为真实 500m 视野):
+ *   目标: 输出 64px 覆盖 TARGET_M=500m(输出约 7.81 m/px);
+ *   瓦片级: 源窗 256×256 经 4×4 降采样 → 源窗须覆盖 500m → 源 m/px = 500/256 ≈ 1.953;
+ *   z = clamp(round(log2(156543.03392·cos(lat)·256/TARGET_M)), 14, 17)
+ *     (等价于 log2(EARTH·cos(lat)/1.953); lat=30° 时 ≈16; webrd style=7 支持到 17;
+ *      zoom 取整量化导致实际视野在 500m 附近小幅浮动, 属整数 zoom 固有误差);
+ *   静态图 zoom = z − 1: 128px 源窗同样覆盖 500m, 2× 盒式降采样回 64px 后与
+ *     瓦片级视野/比例完全一致(消除来源切换的缩放跳变);
+ *   世界像素(slippy): px=(lon+180)/360·256·2^z; py=(1−ln(tan(φ)+sec(φ))/π)/2·256·2^z;
+ *   高层级个别瓦片缺失: 逐片失败已记日志并跳过, 剩余片拼图仍有效(全部缺失才降级);
+ *   路线投影: cur 锚定 + 各级降采样后实际米/像素的同一仿射(与路网严格对齐);
+ *   [TARGET_M] 保持在常量区可调(改 500 → 其它视野, 其余推导全部随动)。
  *
  * 单色化(B 节写死规则):
  *   L = 0.299R + 0.587G + 0.114B; 道路 ⇔ L ≥ 190 且 (max(R,G,B)−min(R,G,B)) ≤ 24
@@ -56,6 +59,8 @@ import kotlin.math.tan
  * 6×6 清空(分离圈)再 4×4 实心。投影与 MinimapEncoder 同一仿射公式形状(线性
  * 经纬差 + y 翻转 + round + clamp), 但【锚定当前位置视野而非路线包围盒】,
  * 比例取该级底图降采样后的实际米/像素 —— 路线与路网严格对齐。
+ * [projectCur] 对外暴露同源投影(T5 校正单裁决 2): 合成位图生效期间, 逐秒 #p
+ * 用它投影, 消除 #p 与位图的坐标基准跳变。
  *
  * 静态图 URL(≤8KB 控制): paths=5,0x0000FF,1:{polyline}(weight=5/高对比深蓝/
  * 不透明, 无填充); 抽稀 = 每第 N 点取一 + 首尾必含, N = ceil(点数/380) 起步,
@@ -66,7 +71,7 @@ object MapBitmapComposer {
     private const val TAG = "MapComposer"
 
     // ---- 视野与缩放(A 节, 写死) ----
-    /** 目标视野米数(工单命名锚点; 实际视野推导见类头"存疑备查") */
+    /** 目标视野米数(校正单裁决 1: 输出 64px 覆盖此视野; 推导见类头"缩放与瓦片数学") */
     private const val TARGET_M = 500.0
     /** 输出位图边长 = HudProtocol.MAP_W(64) */
     private const val OUT_PX = 64
@@ -76,12 +81,14 @@ object MapBitmapComposer {
     private const val S_TILE = 4
     /** 静态图路径降采样因子(128px → 64px) */
     private const val S_STATIC = 2
-    /** m/px_src = TARGET_M/64*4 = 31.25(工单写死) */
-    private const val M_PER_PX_SRC = TARGET_M / OUT_PX * S_TILE
+    /** 源米/像素 = TARGET_M/SRC_PX = 500/256 ≈ 1.953(校正单裁决 1: 源窗恰好覆盖 500m;
+     *  经 4× 降采样输出 ≈7.81 m/px, 即 64px 覆盖 500m。整数 zoom 取整导致实际值小幅浮动) */
+    private const val M_PER_PX_SRC = TARGET_M / SRC_PX
     /** 赤道处 z=0 每像素米数(256px 瓦片, slippy 标准常数) */
     private const val EARTH_M_PER_PX_Z0 = 156543.03392
-    private const val Z_MIN = 10
-    private const val Z_MAX = 13
+    /** 校正单裁决 1: webrd style=7 支持到 17, 500m 视野落在高层级 */
+    private const val Z_MIN = 14
+    private const val Z_MAX = 17
     /** 纬差 1° 近似米数(仿射投影用, 与高德骑行场景精度匹配) */
     private const val M_PER_DEG_LAT = 111320.0
     /** 单片瓦片边长 256 */
@@ -115,8 +122,36 @@ object MapBitmapComposer {
     private val ioPool = Executors.newSingleThreadExecutor { r -> Thread(r, "map-compose") }
     private val inFlight = AtomicBoolean(false)
 
+    // ---- 最近一次合成位图的投影上下文(T5 校正单裁决 2) ----
+    // finishBits 在位图产出时写入(io 单线程), 纯折线帧置 null; projectCur 在主线程
+    // 读(@Volatile 保证可见)。供 HudService 把逐秒 #p 投进当前生效位图, 消除
+    // "#p 包围盒投影 vs 位图 cur 锚定投影"的基准跳变。
+    @Volatile private var lastAnchor: Pair<Double, Double>? = null   // 该帧锚点(=合成时的 cur)
+    @Volatile private var lastMPerPxOut = 0.0                        // 该帧输出米/像素
+
     /** 合成进行中? (HudService 12s 节拍判定用, 避免对在途合成重复计时) */
     fun isBusy(): Boolean = inFlight.get()
+
+    /**
+     * 查询: 把任意经纬度(逐秒 #p 的当前位置)投影进【最近一次合成】的位图坐标 ——
+     * 与该帧位图同锚点、同比例(同源投影), 消除 #p 与位图的基准跳变(裁决 2)。
+     * @return 位图内像素 (0..63); 返回 null 则调用方跳过该秒 #p:
+     *   - 尚无有效上下文(只有纯折线兜底帧 / 刚启动): 纯折线帧位图是包围盒投影,
+     *     本函数无从对齐, 由调用方回落 MinimapEncoder.projectInto;
+     *   - 目标点投影后落在位图外(位置漂出 500m 视野, 等下一 12s 节拍重合成)。
+     */
+    fun projectCur(point: Pair<Double, Double>): Pair<Int, Int>? {
+        val anchor = lastAnchor ?: return null
+        val mPerPx = lastMPerPxOut
+        if (mPerPx <= 0.0) return null
+        val pxPerDegLon = M_PER_DEG_LAT * cos(Math.toRadians(anchor.first)) / mPerPx
+        val pxPerDegLat = M_PER_DEG_LAT / mPerPx
+        val xf = OUT_PX / 2.0 + (point.second - anchor.second) * pxPerDegLon
+        val yf = OUT_PX / 2.0 - (point.first - anchor.first) * pxPerDegLat
+        // 越界(取整前判定)返回 null 而非钳边: 位置出视野时不该贴边显示
+        if (xf < 0.0 || xf > OUT_PX - 1.0 || yf < 0.0 || yf > OUT_PX - 1.0) return null
+        return xf.roundToInt().coerceIn(0, OUT_PX - 1) to yf.roundToInt().coerceIn(0, OUT_PX - 1)
+    }
 
     /**
      * 异步合成底图缩略图(降级链见类头), 结果经 main handler 回调
@@ -158,6 +193,11 @@ object MapBitmapComposer {
             if (out == null) out = Pair(MinimapEncoder.encode(routeSnap, cur), "polyline")
             val res = out.first
             val src = out.second
+            if (src == "polyline") {
+                // 纯折线帧无 cur 锚定投影上下文(包围盒位图): 清掉, projectCur 随之
+                // 返回 null, HudService 的 #p 回落 MinimapEncoder.projectInto(裁决 2)
+                lastAnchor = null
+            }
             Log.i(TAG, "[底图] 合成完成 source=$src 总耗时=${System.currentTimeMillis() - t0}ms")
             mainHandler.post {
                 inFlight.set(false)
@@ -182,8 +222,10 @@ object MapBitmapComposer {
     ): Pair<MinimapResult, String>? {
         val t0 = System.currentTimeMillis()
         try {
-            // zoom = A 节基础 z + 2(128px 下载后 2× 盒式降采样回 64px, 工单 D)
-            val zStatic = baseZoom(cur.first) + 2
+            // 校正单裁决 1: zoom = 基础 z − 1 —— 128px 源窗在 z−1 下与 256px 源窗在 z
+            // 覆盖同样 500m(m/px = 2×源 1.953 ≈ 3.906), 2× 盒式降采样回 64px 后
+            // 输出米/像素与瓦片级完全一致, 消除来源切换的缩放跳变
+            val zStatic = baseZoom(cur.first) - 1
             val url = buildStaticUrl(cur, route, zStatic, webKey)
             if (url == null) {
                 logFail("静态图", "路线抽稀后 URL 仍超 8KB", t0)
@@ -289,7 +331,7 @@ object MapBitmapComposer {
         val t0 = System.currentTimeMillis()
         try {
             val lat = cur.first
-            val z = baseZoom(lat)   // 钳 10..13(A 节写死公式)
+            val z = baseZoom(lat)   // 钳 14..17(校正单裁决 1 公式)
             val cpx = lonToPx(cur.second, z)
             val cpy = latToPy(lat, z)
             val left = cpx.roundToInt() - SRC_PX / 2
@@ -344,7 +386,11 @@ object MapBitmapComposer {
         }
     }
 
-    /** A 节写死公式: z = round(log2(156543.03392·cos(lat)/31.25)), 钳 10..13 */
+    /**
+     * 校正单裁决 1 公式: z = clamp(round(log2(156543.03392·cos(lat)·256/TARGET_M)), 14, 17)。
+     * 与 log2(EARTH·cos(lat)/M_PER_PX_SRC) 严格等价(M_PER_PX_SRC = TARGET_M/256),
+     * lat=30° 时 ≈16.08 → 16, 深圳 lat≈22.5° 时 ≈16.18 → 16。
+     */
     private fun baseZoom(latDeg: Double): Int =
         log2(EARTH_M_PER_PX_Z0 * cos(Math.toRadians(latDeg)) / M_PER_PX_SRC)
             .roundToInt().coerceIn(Z_MIN, Z_MAX)
@@ -389,6 +435,9 @@ object MapBitmapComposer {
         }
         overlayRouteAndPos(img, route, cur, mPerPxOut)
         val pos = project(cur.first, cur.second, cur, mPerPxOut)   // cur=锚点 → (32,32)
+        // 记录本帧投影上下文(裁决 2): projectCur 据此把逐秒 #p 投进本帧位图
+        lastAnchor = cur
+        lastMPerPxOut = mPerPxOut
         return MinimapResult(packBits(img), pos.first, pos.second, true)
     }
 
