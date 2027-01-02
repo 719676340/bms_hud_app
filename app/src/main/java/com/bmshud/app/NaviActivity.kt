@@ -100,6 +100,10 @@ class NaviActivity : Activity() {
     private lateinit var hintRow: TextView                      // "长按地图选目的地"提示行(HOME 态)
     private lateinit var bottomOverlay: android.widget.LinearLayout // 底部卡片带+按钮容器
     private lateinit var guidePanel: android.widget.LinearLayout    // 导航态指引面板(NAVIGATING)
+    private lateinit var guideTurnTv: TextView                      // 面板左: 转向字形
+    private lateinit var guideDistTv: TextView                      // 面板中上: 距离大字
+    private lateinit var guideRemainTv: TextView                    // 面板中下: 剩余距离/时间
+    private lateinit var guideStopBtn: Button                       // 面板右: 停止导航按钮
     private lateinit var mapView: MapView
     private lateinit var cardBox: android.widget.LinearLayout   // 卡片区竖排容器
     private lateinit var routeStrip: HorizontalScrollView       // v0.8 横滑卡片带
@@ -388,8 +392,11 @@ class NaviActivity : Activity() {
             setMargins(pad, 0, pad, (8 * density).toInt())   // 四周留缝, 悬浮卡片观感
         })
 
-        // v0.9 导航态指引面板(T7-D, NAVIGATING 态替换卡片带): 半透明深色,
-        // 内容(转向字形/距离/剩余/停止按钮)在 T7-D 填充, 这里先建壳统一收口显隐
+        // v0.9 导航态指引面板(T7-D, NAVIGATING 态替换卡片带): 半透明深色 120dp 高,
+        // 布局 = 左:48sp 转向字形 | 中:距离大字(上)+剩余(下) | 右:停止导航按钮。
+        // 数据只读 NaviController.latest(1Hz 轮询刷新), 零数据层改动。
+        // 注: 手机端展示要素仅转向/距离/剩余(数据层无路名/车道/红绿灯字段),
+        // 出行方式等属于未来数据层工单范围。
         guidePanel = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.HORIZONTAL
             gravity = android.view.Gravity.CENTER_VERTICAL
@@ -399,6 +406,49 @@ class NaviActivity : Activity() {
             }
             val p = (12 * density).toInt()
             setPadding(p, p, p, p)
+            // 左: 大号转向字形(turnCode L/R/F 映射, N 显示空心"◇")
+            guideTurnTv = TextView(this@NaviActivity).apply {
+                textSize = 48f
+                setTextColor(COLOR_GUIDE_FG)
+                typeface = Typeface.DEFAULT_BOLD
+                gravity = android.view.Gravity.CENTER
+                minWidth = (56 * density).toInt()
+            }
+            addView(guideTurnTv, android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT))
+            // 中: 距离大字(上) + 剩余(下), 占满中间
+            val midBox = android.widget.LinearLayout(this@NaviActivity).apply {
+                orientation = android.widget.LinearLayout.VERTICAL
+            }
+            guideDistTv = TextView(this@NaviActivity).apply {
+                textSize = 28f
+                setTextColor(COLOR_GUIDE_FG)
+                typeface = Typeface.DEFAULT_BOLD
+            }
+            guideRemainTv = TextView(this@NaviActivity).apply {
+                textSize = 14f
+                setTextColor(COLOR_GUIDE_SUB)
+            }
+            midBox.addView(guideDistTv)
+            midBox.addView(guideRemainTv)
+            addView(midBox, android.widget.LinearLayout.LayoutParams(0,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = (16 * density).toInt()
+            })
+            // 右: 停止导航按钮(与预览态停止按钮同一动作; 单实例 View 无法同时挂两个
+            // 父容器, 故面板内为独立按钮, 行为与 NaviController.stop() 链路一致)
+            guideStopBtn = Button(this@NaviActivity).apply {
+                text = "停止导航"
+                minHeight = (48 * density).toInt()   // 触摸目标 ≥48dp(T7-E)
+            }
+            guideStopBtn.setOnClickListener {
+                NaviController.stop()
+                Toast.makeText(this@NaviActivity, "已停止", Toast.LENGTH_SHORT).show()
+            }
+            addView(guideStopBtn, android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT))
             visibility = View.GONE
         }
         root.addView(guidePanel, android.widget.FrameLayout.LayoutParams(
@@ -516,11 +566,47 @@ class NaviActivity : Activity() {
         }
     }
 
-    // ---------------- 导航态指引面板(T7-D, 内容在后续提交填充) ----------------
+    // ---------------- 导航态指引面板(T7-D): 只读 latest, 1Hz 轮询驱动刷新 ----------------
 
-    /** 指引面板刷新: 只读 NaviController.latest(1Hz 轮询驱动), 后续提交填充 */
+    /**
+     * 指引面板刷新: 数据只读 NaviController.latest(500ms 轮询调用, 数据本身
+     * 1Hz 来自 onNaviInfoUpdate), 零数据层改动:
+     *   左  转向字形: L->◀ / R->▶ / F->▲ / 其他(含 N)->◇(空心);
+     *   中上 距离大字: distM<1000 显示"350m", 否则"1.2km"; <100m 变红, 否则白;
+     *        null(未知)显示"--";
+     *   中下 剩余: "剩余 x.x km · xx min", pathRemainM/pathRemainSec 任一为 null
+     *        时整行省略(隐藏);
+     *   右  停止按钮为常驻视图, 无需刷新。
+     */
     private fun updateGuidePanel() {
-        // 占位: T7-D 提交里填充转向字形/距离/剩余/停止按钮刷新逻辑
+        val s = NaviController.latest
+        guideTurnTv.text = when (s.turnCode) {
+            "L" -> "◀"
+            "R" -> "▶"
+            "F" -> "▲"
+            else -> "◇"
+        }
+        val d = s.distM
+        if (d == null) {
+            guideDistTv.text = "--"
+            guideDistTv.setTextColor(COLOR_GUIDE_FG)
+        } else {
+            guideDistTv.text = if (d < 1000) "${d}m"
+            else String.format(java.util.Locale.US, "%.1fkm", d / 1000.0)
+            // 临近转向(<100m)红色警示, 其余白色(T7-D)
+            guideDistTv.setTextColor(if (d < 100) COLOR_GUIDE_WARN else COLOR_GUIDE_FG)
+        }
+        val rm = s.pathRemainM
+        val rs = s.pathRemainSec
+        if (rm == null || rs == null) {
+            // 剩余字段未知(骑行模式字段有效性待验, 负值已由数据层归 null): 整行省略
+            guideRemainTv.visibility = View.INVISIBLE
+        } else {
+            guideRemainTv.text = "剩余 %.1f km · %d min".format(
+                java.util.Locale.US, rm / 1000.0, rs / 60
+            )
+            guideRemainTv.visibility = View.VISIBLE
+        }
     }
 
     // ---------------- 地图 ----------------
@@ -1103,5 +1189,10 @@ class NaviActivity : Activity() {
         private val COLOR_CARD_NORM_BG = 0xFFEFEFEF.toInt()  // 卡片未选: 灰底
         private val COLOR_CARD_STROKE = 0xFF00BCD4.toInt()   // 卡片选中描边: 青色(2dp)
         private val COLOR_CARD_FG = 0xFF222222.toInt()       // 卡片文字(两态同色, 靠底色/描边区分)
+
+        // 指引面板配色(T7-D): 深色底上白字为主, <100m 警示红, 副行灰(同一色值体系内)
+        private val COLOR_GUIDE_FG = 0xFFFFFFFF.toInt()      // 转向字形/距离大字: 白
+        private val COLOR_GUIDE_SUB = 0xFFAAAAAA.toInt()     // 剩余副行: 灰
+        private val COLOR_GUIDE_WARN = 0xFFFF4444.toInt()    // 距离<100m 临近转向警示红(工单指定)
     }
 }
