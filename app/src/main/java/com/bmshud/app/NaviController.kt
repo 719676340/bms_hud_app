@@ -1,6 +1,8 @@
 package com.bmshud.app
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import com.amap.api.location.AMapLocationClient
 import com.amap.api.location.AMapLocationClientOption
@@ -8,6 +10,7 @@ import com.amap.api.maps.model.LatLng
 import com.amap.api.navi.AMapNavi
 import com.amap.api.navi.AMapNaviListener
 import com.amap.api.navi.NaviSetting
+import com.amap.api.navi.enums.NaviType
 import com.amap.api.navi.enums.TravelStrategy
 import com.amap.api.navi.model.NaviLatLng
 import com.amap.api.navi.model.NaviPoi
@@ -61,6 +64,19 @@ import com.amap.api.navi.model.NaviPoi
  * -> 去重 -> 发布 routeOptions 并 routePreviewSeq++(页面画卡片/折线,
  * T4 编码器读 routeOptions/selectedRouteIndex 全量重发)
  * -> 用户点[开始导航] beginNavigation() -> startNavi(1) 才进入导航态。
+ *
+ * v0.10.1 室内可用性(javadoc 核对结论, 依据 Android_Navi_Doc 与
+ * Android_Location_Doc 各类页面):
+ *   - 模拟导航常量: AMapNavi 类内没有 GPS/EMULATOR 常量(field summary 仅
+ *     SLOPE_TYPE_UP/DOWN), 导航类型常量在 com.amap.api.navi.enums.NaviType
+ *     常量接口(public static final int): NONE=-1 / GPS=1(实时) /
+ *     EMULATOR=2(模拟) / CRUISE=3, 与 startNavi(int) 参数注释
+ *     "导航类型, 1:实时导航 2:模拟导航"吻合 —— 本类用
+ *     startNavi(NaviType.EMULATOR) 做模拟骑行(室内无 GPS 也能全链路演示)。
+ *   - 起点兜底: AMapLocationClient.getLastKnownLocation() -> AMapLocation
+ *     ("获取最后位置", 2.0.0 起), 室内通常有最近缓存; 隐私接口
+ *     updatePrivacyShow/Agree 已在 init 先行, 满足调用前提;
+ *     拿不到/坐标无效时返回 null 或 (0,0), 跳过该级继续等实时定位。
  */
 object NaviController {
 
@@ -109,11 +125,42 @@ object NaviController {
     @Volatile var previewError: String? = null
         private set
 
+    /** 本次算路起点来源("当前定位"/"最近位置"/""未定), 卡片与日志标注用(v0.10.1) */
+    @Volatile var startSource: String = ""
+        private set
+
+    /** 正在等待定位起点(室内无定位时算路挂起), 页面显示"正在定位…"提示用(v0.10.1) */
+    @Volatile var awaitingLocation: Boolean = false
+        private set
+
+    /** 当前导航是否模拟骑行(beginNavigation(simulate=true) 置位, stop 复位), 面板标注用 */
+    @Volatile var isSimulating: Boolean = false
+        private set
+
     private var navi: AMapNavi? = null
     private var locClient: AMapLocationClient? = null
     private var lastLoc: NaviLatLng? = null
     private var initialized = false
     private var startPending: NaviLatLng? = null   // 等定位后自动开始的目的地
+
+    // ---------------- 定位等待(v0.10.1): 挂起提示 + 30s 超时取消 ----------------
+
+    /** 起点等待超时窗: 超时取消挂起的算路并通知页面清提示(T10-C"超时清提示") */
+    private const val LOC_TIMEOUT_MS = 30_000L
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val locTimeoutRunnable = Runnable {
+        if (!awaitingLocation) return@Runnable   // 已拿到定位/已被 stop 清场, 不动
+        awaitingLocation = false
+        startPending = null
+        synchronized(previewLock) {
+            previewActive = false
+            pendingDest = null
+        }
+        previewError = "定位超时, 请到窗边或空旷处后重新选点"
+        routePreviewSeq++   // 页面感知: 清等待提示 + Toast 错误
+        Log.w(TAG, "等待定位起点超时(${LOC_TIMEOUT_MS}ms), 已取消挂起的算路")
+    }
 
     // ---------------- 预览算路流程状态(主线程发起, SDK 回调线程收尾, previewLock 同步) ----------------
 
@@ -153,7 +200,11 @@ object NaviController {
     /**
      * 搜索并选定终点后调: 发起骑行算路, 成功后进入【预览态】(出卡片+折线),
      * 不再自动 startNavi —— 由用户点[开始导航]时经 beginNavigation() 进入导航。
-     * 返回 false 表示请求未受理(SDK 未初始化); 无定位时受理但挂起等定位。
+     * 返回 false 表示请求未受理(SDK 未初始化)。
+     *
+     * v0.10.1 起点三级解析: 当前定位 -> 最近位置缓存(getLastKnownLocation) ->
+     * 都没有则挂起等定位(awaitingLocation 置位供页面提示; startPending 语义
+     * 保留: 定位到手且用户仍在预览意图时自动继续算路; 30s 超时自动取消)。
      */
     fun previewRoute(dest: NaviLatLng): Boolean {
         if (navi == null) {
@@ -171,15 +222,54 @@ object NaviController {
         }
         // 复位转向字段(active 语义不变: 仍只在 startNavi 后为 true)
         latest = latest.copy(active = false, turnCode = "N", distM = null, iconRaw = -1)
-        val from = lastLoc
+        val from = resolveStart()
         if (from == null) {
+            // 室内无 GPS 且无缓存: 挂起等实时定位, 页面显示"正在定位起点…"提示
             startPending = dest
-            Log.w(TAG, "等待定位后自动算路...")
+            awaitingLocation = true
+            mainHandler.removeCallbacks(locTimeoutRunnable)
+            mainHandler.postDelayed(locTimeoutRunnable, LOC_TIMEOUT_MS)
+            Log.w(TAG, "无当前定位且无最近位置缓存, 等待定位后自动算路(室内常见)...")
             return true   // 请求已受理, 定位回调里补发
         }
+        awaitingLocation = false
+        mainHandler.removeCallbacks(locTimeoutRunnable)
         startPending = null
         issueStrategy(from, dest, 0)
         return true
+    }
+
+    /**
+     * 算路起点三级解析(v0.10.1 室内可用性):
+     *   1) lastLoc —— 连续定位最近一次有效坐标(户外正常路径, 行为不变);
+     *   2) 兜底 AMapLocationClient.getLastKnownLocation()(javadoc "获取最后位置",
+     *      2.0.0 起; 室内通常有缓存; 隐私接口已在 init 先行满足调用前提) ——
+     *      返回 null/错误码非 0/坐标 (0,0) 均视为无效跳下一级;
+     *   3) 两级皆空 -> null, 由调用方挂起等定位并置 awaitingLocation。
+     * 命中前两级会写 startSource("当前定位"/"最近位置")供卡片与日志标注。
+     */
+    private fun resolveStart(): NaviLatLng? {
+        lastLoc?.let {
+            startSource = "当前定位"
+            return it
+        }
+        try {
+            val last = locClient?.getLastKnownLocation()
+            if (last != null && last.errorCode == 0 &&
+                (last.latitude != 0.0 || last.longitude != 0.0)
+            ) {
+                val ll = NaviLatLng(last.latitude, last.longitude)
+                lastLoc = ll   // 顺手喂给连续定位缓存: 串行两轮算路起点一致
+                startSource = "最近位置"
+                Log.i(TAG, "起点兜底: getLastKnownLocation -> $ll")
+                return ll
+            }
+            Log.w(TAG, "getLastKnownLocation 无效缓存: $last")
+        } catch (e: Exception) {
+            Log.w(TAG, "getLastKnownLocation 异常: ${e.message}")
+        }
+        startSource = ""
+        return null
     }
 
     /** 旧入口(空壳转调): v0.6 的"算路即导航"语义已废弃, 现在只进预览态 */
@@ -309,20 +399,29 @@ object NaviController {
         return out
     }
 
-    /** 预览态下用户点[开始导航]: 对当前路径进入实时 GPS 导航(startNavi 1=实时) */
-    fun beginNavigation(): Boolean {
+    /**
+     * 预览态下用户点[开始导航/模拟骑行]: 对当前路径进入导航。
+     * simulate=false 实时 GPS 导航(NaviType.GPS=1); =true 模拟骑行
+     * (NaviType.EMULATOR=2, 见类头核对结论): SDK 沿路线虚拟行进,
+     * onNaviInfoUpdate/onLocationChange 照常回调, HUD 全链路真实数据流。
+     * 两者互斥: startNavi 单实例语义保证同一时刻只有一个导航在跑,
+     * latest.active 防连点。
+     */
+    fun beginNavigation(simulate: Boolean = false): Boolean {
         if (routeOptions.isEmpty()) {
             Log.w(TAG, "无预览路线, 忽略开始导航(仅预览态有效)")
             return false
         }
         if (latest.active) return true   // 已在导航中, 防连点
+        isSimulating = simulate
         val ok = try {
-            navi?.startNavi(1) ?: false   // 骑行导航前无 selectRouteId(仅驾车), 导航当前路径
+            // 骑行导航前无 selectRouteId(仅驾车), 导航当前路径
+            navi?.startNavi(if (simulate) NaviType.EMULATOR else NaviType.GPS) ?: false
         } catch (e: Exception) {
             Log.e(TAG, "startNavi 异常: ${e.message}")
             false
         }
-        Log.i(TAG, "开始导航: $ok")
+        Log.i(TAG, "开始导航: $ok (simulate=$simulate)")
         return ok
     }
 
@@ -339,6 +438,10 @@ object NaviController {
             collected.clear()
         }
         startPending = null
+        awaitingLocation = false
+        isSimulating = false
+        startSource = ""
+        mainHandler.removeCallbacks(locTimeoutRunnable)   // 定位等待超时一并撤下
         routeOptions = emptyList()
         selectedRouteIndex = 0
         previewError = null
@@ -366,6 +469,10 @@ object NaviController {
             collected.clear()
         }
         startPending = null
+        awaitingLocation = false
+        isSimulating = false
+        startSource = ""
+        mainHandler.removeCallbacks(locTimeoutRunnable)
         routeOptions = emptyList()
         selectedRouteIndex = 0
         previewError = null

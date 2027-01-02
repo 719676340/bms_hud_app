@@ -7,6 +7,7 @@ import android.location.Location
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.Log
@@ -86,13 +87,27 @@ import com.amap.api.services.help.Tip
  *                 替换卡片带, 停止按钮保留。
  * 数据层零改动; UI 只读 latest/routeOptions, 仅按既有约定写
  * selectedRouteIndex/routePreviewSeq(selectRoute)。
+ *
+ * v0.10.1 室内可用性(T10):
+ *   - T10-A/C: 选点后数据层可能因室内无定位挂起(previewRoute 受理但等起点),
+ *     本页记录请求时刻, 轮询里"HOME 态 + awaitingLocation + 超过 3s"时把
+ *     HOME 提示行文案换为"正在定位起点…室内请用【模拟骑行】"; 算路成功
+ *     (进 PREVIEW, 提示行由 setState 收起)/失败/超时(awaitingLocation 复位,
+ *     文本回"长按地图选目的地")各路径均自动清提示。
+ *   - 卡片带上方新增"起点=当前定位/最近位置"标注行(读 NaviController.startSource)。
+ *   - T10-B: PREVIEW 按钮行新增第三颗「模拟骑行」(稍小字号) ->
+ *     beginNavigation(simulate=true) -> startNavi(NaviType.EMULATOR), 室内
+ *     无 GPS 也能全链路演示; 指引面板模拟态加一行"模拟演示中"小字
+ *     (guideSimTv, 读 NaviController.isSimulating)。
  */
 class NaviActivity : Activity() {
 
     private lateinit var kwEdit: EditText
     private lateinit var searchBtn: Button
     private lateinit var startBtn: Button
+    private lateinit var simBtn: Button          // v0.10.1 模拟骑行(PREVIEW 按钮行第三颗)
     private lateinit var stopBtn: Button
+    private lateinit var startSourceTv: TextView // v0.10.1 "起点=当前定位/最近位置"标注行
     private lateinit var listView: ListView
     private lateinit var recentList: ListView                   // v0.9 历史目的地列表(HOME 态)
     private lateinit var searchRow: android.widget.LinearLayout // 搜索卡(HOME 态显示)
@@ -103,6 +118,7 @@ class NaviActivity : Activity() {
     private lateinit var guideTurnTv: TextView                      // 面板左: 转向字形
     private lateinit var guideDistTv: TextView                      // 面板中上: 距离大字
     private lateinit var guideRemainTv: TextView                    // 面板中下: 剩余距离/时间
+    private lateinit var guideSimTv: TextView                       // 面板中下: "模拟演示中"(v0.10.1)
     private lateinit var guideStopBtn: Button                       // 面板右: 停止导航按钮
     private lateinit var mapView: MapView
     private lateinit var cardBox: android.widget.LinearLayout   // 卡片区竖排容器
@@ -172,6 +188,9 @@ class NaviActivity : Activity() {
 
     private var seenPreviewSeq = -1L   // 轮询已处理的 routePreviewSeq
 
+    /** 本次算路请求时刻(SystemClock.elapsedRealtime), T10-C 定位等待提示的 3s 计时起点 */
+    private var previewReqAtMs = 0L
+
     private val previewPoll = object : Runnable {
         override fun run() {
             val seq = NaviController.routePreviewSeq
@@ -187,6 +206,9 @@ class NaviActivity : Activity() {
                 seenPreviewSeq = seq
                 syncPreviewUi(true)
             }
+            // v0.10.1 定位等待提示(T10-C): 室内选点后等起点超 3s 时换提示文案,
+            // 算路成功/失败/超时(awaitingLocation 复位)后文本自动回"长按地图选目的地"
+            updateLocatingHint(s)
             uiHandler.postDelayed(this, POLL_MS)
         }
     }
@@ -350,6 +372,16 @@ class NaviActivity : Activity() {
             orientation = android.widget.LinearLayout.VERTICAL
             visibility = View.GONE
         }
+        // v0.10.1 起点来源标注行: "起点=当前定位/最近位置", 位于卡片带上方
+        // (数据层 NaviController.startSource, syncPreviewUi 里刷新)
+        startSourceTv = TextView(this).apply {
+            textSize = 12f
+            setTextColor(COLOR_GUIDE_SUB)
+            visibility = View.GONE
+        }
+        cardBox.addView(startSourceTv, android.widget.LinearLayout.LayoutParams(
+            android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT))
         routeStrip = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false   // 滚动条隐藏(工单 T5-C)
             setOnScrollChangeListener { _, _, _, _, _ ->
@@ -369,13 +401,24 @@ class NaviActivity : Activity() {
             text = "开始导航"
             isEnabled = false   // 仅预览路线就绪后可点(轮询里维护)
         }
+        // v0.10.1 模拟骑行(T10-B): PREVIEW 按钮行第三颗, 稍小字号区分主次;
+        // 室内无 GPS 时 startNavi(NaviType.EMULATOR) 沿路线虚拟行进, 全链路可演示
+        simBtn = Button(this).apply {
+            text = "模拟骑行"
+            textSize = 12f
+            isEnabled = false   // 与开始导航同批维护(syncPreviewUi/setState)
+        }
         stopBtn = Button(this).apply { text = "停止导航" }
-        // 按钮行: 开始/停止各占一半, 中间留缝
+        // 按钮行: 开始/模拟骑行/停止三颗均分, 中间留缝
         val btnRow = android.widget.LinearLayout(this).apply {
             orientation = android.widget.LinearLayout.HORIZONTAL
         }
         btnRow.addView(startBtn, android.widget.LinearLayout.LayoutParams(0,
             android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        btnRow.addView(simBtn, android.widget.LinearLayout.LayoutParams(0,
+            android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+            leftMargin = (8 * density).toInt()
+        })
         btnRow.addView(stopBtn, android.widget.LinearLayout.LayoutParams(0,
             android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
             leftMargin = (8 * density).toInt()
@@ -430,8 +473,16 @@ class NaviActivity : Activity() {
                 textSize = 14f
                 setTextColor(COLOR_GUIDE_SUB)
             }
+            // v0.10.1 模拟演示标注(T10-B): beginNavigation(simulate=true) 时显示
+            guideSimTv = TextView(this@NaviActivity).apply {
+                text = "模拟演示中"
+                textSize = 11f
+                setTextColor(COLOR_GUIDE_SUB)
+                visibility = View.GONE
+            }
             midBox.addView(guideDistTv)
             midBox.addView(guideRemainTv)
+            midBox.addView(guideSimTv)
             addView(midBox, android.widget.LinearLayout.LayoutParams(0,
                 android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
                 leftMargin = (16 * density).toInt()
@@ -497,7 +548,7 @@ class NaviActivity : Activity() {
                 adoptDest(pois[pos].second, pois[pos].first)
             }
         }
-        // [开始导航]: 仅预览路线就绪后可点 -> beginNavigation -> startNavi(1)
+        // [开始导航]: 仅预览路线就绪后可点 -> beginNavigation(false) -> startNavi(GPS=1)
         startBtn.setOnClickListener {
             if (NaviController.routeOptions.isEmpty()) {
                 Toast.makeText(this, "还没有可用的路线预览", Toast.LENGTH_SHORT).show()
@@ -508,6 +559,19 @@ class NaviActivity : Activity() {
                 return@setOnClickListener
             }
             Toast.makeText(this, "导航开始", Toast.LENGTH_SHORT).show()
+        }
+        // [模拟骑行](v0.10.1 T10-B): beginNavigation(true) -> startNavi(EMULATOR=2),
+        // 室内无 GPS 也能走完整导航数据流; 与真实导航互斥(startNavi 单实例语义)
+        simBtn.setOnClickListener {
+            if (NaviController.routeOptions.isEmpty()) {
+                Toast.makeText(this, "还没有可用的路线预览", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (!NaviController.beginNavigation(simulate = true)) {
+                Toast.makeText(this, "模拟骑行启动失败", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            Toast.makeText(this, "模拟骑行开始", Toast.LENGTH_SHORT).show()
         }
         stopBtn.setOnClickListener {
             NaviController.stop()
@@ -560,9 +624,28 @@ class NaviActivity : Activity() {
             renderedRef = null
             renderedCardsRef = null
         }
-        if (s != STATE_PREVIEW) startBtn.isEnabled = false
+        if (s != STATE_PREVIEW) {
+            startBtn.isEnabled = false
+            simBtn.isEnabled = false   // v0.10.1 模拟骑行与开始导航同批显隐维护
+        }
         if (s == STATE_NAVIGATING) {
             updateGuidePanel()   // 面板立即可见即刷新一次, 不等下个轮询拍
+        }
+    }
+
+    /**
+     * 定位等待提示(T10-C): HOME 态且数据层仍在等起点(awaitingLocation)、且距
+     * 选点超过 3s 时, 把 HOME 提示行文案换为定位指引; 其余情况复位文案并交还
+     * setState 管显隐 —— 算路成功(转 PREVIEW)/失败/超时(awaitingLocation 被
+     * 数据层复位)后提示自动消失。
+     */
+    private fun updateLocatingHint(s: Int) {
+        val waiting = NaviController.awaitingLocation &&
+            SystemClock.elapsedRealtime() - previewReqAtMs >= LOC_HINT_DELAY_MS
+        if (s == STATE_HOME && waiting) {
+            hintRow.text = "正在定位起点…室内请用【模拟骑行】"
+        } else {
+            hintRow.text = "长按地图选目的地"
         }
     }
 
@@ -607,6 +690,8 @@ class NaviActivity : Activity() {
             )
             guideRemainTv.visibility = View.VISIBLE
         }
+        // v0.10.1 模拟演示标注(T10-B): 模拟骑行时多一行小字, 真实导航不显示
+        guideSimTv.visibility = if (NaviController.isSimulating) View.VISIBLE else View.GONE
     }
 
     // ---------------- 地图 ----------------
@@ -855,14 +940,21 @@ class NaviActivity : Activity() {
         // v0.9 历史目的地写点(T7-B): 选点即记, 不等算路结果; 仅本机存储无云端同步
         RecentDestStore.save(this, title, ll.latitude, ll.longitude)
         Toast.makeText(this, "已选: $title", Toast.LENGTH_SHORT).show()
-        // 旧预览 UI 先撤下(折线逐引用 remove, 卡片收起), 等新预览发布再画
+        // v0.10.1 记录算路请求时刻: T10-C 定位等待提示的 3s 计时起点
+        previewReqAtMs = SystemClock.elapsedRealtime()
+        // 旧预览 UI 先撤下(折线逐引用 remove, 卡片收起), 等新预览发布再画。
+        // 注意只能清 routeStrip 内部: 旧版 cardBox.removeAllViews() 会把 routeStrip
+        // 连同 v0.10.1 的起点标注行一起摘出视图树且从不挂回, 预览卡片带再也
+        // 画不出来(顺带修复的既有清场 bug)
         clearPreviewLines()
         renderedRef = null
-        cardBox.removeAllViews()
+        routeStrip.removeAllViews()
         cardViews.clear()
         renderedCardsRef = null
+        startSourceTv.visibility = View.GONE
         cardBox.visibility = View.GONE
         startBtn.isEnabled = false
+        simBtn.isEnabled = false
         // 确认导航 SDK 初始化后发起算路(串行两策略, 成功后发布 routeOptions)
         if (!NaviController.init(this)) {
             Toast.makeText(this, "导航 SDK 初始化失败", Toast.LENGTH_LONG).show()
@@ -890,11 +982,14 @@ class NaviActivity : Activity() {
             renderedRef = null
             renderedCardsRef = null
             startBtn.isEnabled = false
+            simBtn.isEnabled = false
             return
         }
         startBtn.isEnabled = opts.isNotEmpty()
+        simBtn.isEnabled = opts.isNotEmpty()   // v0.10.1 模拟骑行与开始导航同批维护
         if (opts.isEmpty()) {
             cardBox.visibility = View.GONE
+            startSourceTv.visibility = View.GONE
             clearPreviewLines()
             renderedRef = null
             renderedCardsRef = null
@@ -904,6 +999,14 @@ class NaviActivity : Activity() {
                 }
             }
             return
+        }
+        // v0.10.1 起点来源标注(T10-A): "起点=当前定位/最近位置", 数据层留空则隐藏
+        val src = NaviController.startSource
+        if (src.isEmpty()) {
+            startSourceTv.visibility = View.GONE
+        } else {
+            startSourceTv.text = "起点=$src"
+            startSourceTv.visibility = View.VISIBLE
         }
         renderCards(opts)
         renderPreviewLines(opts)
@@ -1177,6 +1280,7 @@ class NaviActivity : Activity() {
         private const val POLL_MS = 500L       // 预览态轮询周期(routePreviewSeq/导航态)
         private const val SCROLL_SETTLE_MS = 120L   // 横滑"静止"去抖窗(事件停 120ms 结算吸附)
         private const val REGEO_TIMEOUT_MS = 3000L  // 长按反地理编码超时兜底窗(T7-C)
+        private const val LOC_HINT_DELAY_MS = 3000L // 选点后无结果多久换"正在定位起点"提示(T10-C)
 
         // v0.9 三态状态机(T7-A): 与 deriveState() 的推导规则一一对应
         private const val STATE_HOME = 0        // 无预览且未导航
